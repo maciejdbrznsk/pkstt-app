@@ -63,9 +63,14 @@ String formatClock(DateTime dt) {
   return '$h:$m';
 }
 
-/// Formats remaining time until departure (`Teraz`, `za 4 min`, or `21:15`).
+/// Formats remaining time until departure (`Teraz`, `za 4 min`, `3 min temu`, or `21:15`).
 String formatCountdown(DateTime target, DateTime now) {
   final diffSec = target.difference(now).inSeconds;
+  if (diffSec < -45) {
+    final minsAgo = (-diffSec / 60).round();
+    if (minsAgo < 60) return '$minsAgo min temu';
+    return formatClock(target);
+  }
   if (diffSec <= 45) return 'Teraz';
   final mins = (diffSec / 60).round();
   if (mins < 60) return 'za $mins min';
@@ -102,6 +107,31 @@ Color lineBadgeColor(
   if (isNightLine(operatorId, shortName)) return palette.nightInk;
   if (operatorId == 'ztm') return palette.ztmOrange;
   return palette.pksBlue;
+}
+
+/// Concise summary of a bay's top destinations for stop bay cards and favorites.
+String formatBaySummarySubtitle(StopBay bay) {
+  if (bay.sampleDirections.isEmpty) return '';
+  return bay.sampleDirections
+      .take(2)
+      .map((d) => '${d.routeShortName} → ${d.headsign}')
+      .join(' · ');
+}
+
+/// Natural numeric-first line number comparison (e.g., 0A, 1, 2, 18, N1).
+int compareLineNumbers(String a, String b) {
+  final re = RegExp(r'^(\d+)(.*)$');
+  final ma = re.firstMatch(a.trim());
+  final mb = re.firstMatch(b.trim());
+  if (ma != null && mb != null) {
+    final na = int.parse(ma.group(1)!);
+    final nb = int.parse(mb.group(1)!);
+    if (na != nb) return na.compareTo(nb);
+    return ma.group(2)!.compareTo(mb.group(2)!);
+  }
+  if (ma != null) return -1;
+  if (mb != null) return 1;
+  return a.compareTo(b);
 }
 
 /// Dual progress computation for mobileMPK-style "2 linie na trasie" visualization.

@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 import '../models/transit_models.dart';
 import 'offline_cache.dart';
+import 'offline_schedule_db.dart';
 
 class ApiException implements Exception {
   ApiException(this.message, {this.statusCode, this.isNetworkError = false});
@@ -24,26 +25,79 @@ class StaticSyncResult {
     required this.online,
     required this.updated,
     required this.meta,
+    this.bundleDownloaded = false,
   });
 
   final bool online;
   final bool updated;
   final MetaResponse? meta;
+  final bool bundleDownloaded;
+}
+
+class OfflineScheduleStatus {
+  const OfflineScheduleStatus({
+    this.ready = false,
+    this.downloading = false,
+    this.version = '',
+    this.sizeBytes = 0,
+    this.routesCount = 0,
+    this.stopGroupsCount = 0,
+    this.unsupportedByBackend = false,
+    this.error,
+  });
+
+  final bool ready;
+  final bool downloading;
+  final String version;
+  final int sizeBytes;
+  final int routesCount;
+  final int stopGroupsCount;
+  final bool unsupportedByBackend;
+  final String? error;
+
+  OfflineScheduleStatus copyWith({
+    bool? ready,
+    bool? downloading,
+    String? version,
+    int? sizeBytes,
+    int? routesCount,
+    int? stopGroupsCount,
+    bool? unsupportedByBackend,
+    String? error,
+    bool clearError = false,
+  }) {
+    return OfflineScheduleStatus(
+      ready: ready ?? this.ready,
+      downloading: downloading ?? this.downloading,
+      version: version ?? this.version,
+      sizeBytes: sizeBytes ?? this.sizeBytes,
+      routesCount: routesCount ?? this.routesCount,
+      stopGroupsCount: stopGroupsCount ?? this.stopGroupsCount,
+      unsupportedByBackend: unsupportedByBackend ?? this.unsupportedByBackend,
+      error: clearError ? null : (error ?? this.error),
+    );
+  }
 }
 
 /// Client for the unified Rzeszów ZTM + PKS backend (`https://pkstt.maciejdobrzanski.ovh`)
-/// with persistent versioned offline caching and graceful online/offline recovery.
+/// with full versioned offline schedule database, persistent response cache, and automatic
+/// wake-up online recovery.
 class PksttApiClient {
   PksttApiClient({
     this.baseUrl = 'https://pkstt.maciejdobrzanski.ovh',
     http.Client? httpClient,
     OfflineCacheStore? cacheStore,
-  })  : _client = httpClient ?? http.Client(),
-        _cache = cacheStore ?? InMemoryOfflineCacheStore();
+    OfflineBundleStore? bundleStore,
+  })  : _injectedClient = httpClient,
+        _ownedClient = httpClient == null ? http.Client() : null,
+        _cache = cacheStore ?? InMemoryOfflineCacheStore(),
+        _bundleStore = bundleStore ?? InMemoryOfflineBundleStore();
 
   final String baseUrl;
-  final http.Client _client;
+  final http.Client? _injectedClient;
+  http.Client? _ownedClient;
   final OfflineCacheStore _cache;
+  final OfflineBundleStore _bundleStore;
 
   static const Duration _versionCheckInterval = Duration(minutes: 5);
   static const Distance _geoDistance = Distance();
@@ -52,9 +106,18 @@ class PksttApiClient {
   final ValueNotifier<List<StaticFeedStatus>> staticFeeds =
       ValueNotifier<List<StaticFeedStatus>>(const []);
   final ValueNotifier<DateTime?> lastSyncAt = ValueNotifier<DateTime?>(null);
+  final ValueNotifier<OfflineScheduleStatus> offlineScheduleStatus =
+      ValueNotifier<OfflineScheduleStatus>(const OfflineScheduleStatus());
+
+  /// Incremented when connectivity recovers from offline -> online or after app resume succeeds.
+  final ValueNotifier<int> resumeOnlineTick = ValueNotifier<int>(0);
 
   bool lastDeparturesFromCache = false;
   bool lastTripFromCache = false;
+
+  OfflineScheduleDb? _bundleDb;
+  Future<void>? _initBundleFuture;
+  Future<bool>? _inflightBundleDownload;
 
   List<StopGroup>? _cachedAllGroups;
   List<RouteSummary>? _cachedRoutes;
@@ -62,35 +125,216 @@ class PksttApiClient {
   DateTime? _lastMetaCheckedAt;
   Future<StaticSyncResult>? _inflightSync;
 
+  bool _appForeground = true;
+  final List<Timer> _reconnectTimers = [];
+  Timer? _offlineProbeTimer;
+
+  http.Client get _client => _injectedClient ?? (_ownedClient ??= http.Client());
+
+  void _resetOwnedHttpClient() {
+    if (_injectedClient != null) return;
+    _ownedClient?.close();
+    _ownedClient = http.Client();
+  }
+
+  /// Loads any already-downloaded offline schedule bundle from disk in a background isolate.
+  Future<void> initOfflineBundle() {
+    return _initBundleFuture ??= _loadLocalBundle();
+  }
+
+  Future<void> _loadLocalBundle() async {
+    try {
+      final bytes = await _bundleStore.readBundleBytes();
+      if (bytes == null || bytes.isEmpty) {
+        offlineScheduleStatus.value = const OfflineScheduleStatus();
+        return;
+      }
+      final db = await OfflineScheduleDb.decodeGzipped(bytes);
+      _bundleDb = db;
+      offlineScheduleStatus.value = OfflineScheduleStatus(
+        ready: true,
+        version: db.version,
+        sizeBytes: bytes.length,
+        routesCount: db.routes.length,
+        stopGroupsCount: db.stopGroups.length,
+      );
+    } catch (_) {
+      offlineScheduleStatus.value = const OfflineScheduleStatus();
+    }
+  }
+
   void clearCaches() {
     _cachedAllGroups = null;
     _cachedRoutes = null;
     _lastMetaCheckedAt = null;
   }
 
-  Future<int> getScheduleCacheBytes() => _cache.totalBytes();
+  Future<int> getScheduleCacheBytes() async {
+    final results = await Future.wait([
+      _cache.totalBytes(),
+      _bundleStore.totalBytes(),
+    ]);
+    return results[0] + results[1];
+  }
+
+  Future<int> getOfflineBundleBytes() => _bundleStore.totalBytes();
 
   Future<void> clearScheduleCache() async {
     clearCaches();
     _lastMeta = null;
+    _bundleDb = null;
+    _initBundleFuture = null;
     staticFeeds.value = const [];
     lastSyncAt.value = null;
-    await _cache.clearAll();
+    offlineScheduleStatus.value = const OfflineScheduleStatus();
+    await Future.wait([
+      _cache.clearAll(),
+      _bundleStore.clear(),
+    ]);
+  }
+
+  /// Called by root app lifecycle observer when returning from screen lock / background.
+  void onAppResumed() {
+    _appForeground = true;
+    _cancelReconnectTimers();
+    if (isOffline.value) {
+      // Drop any half-open TCP keep-alive sockets left over from before device sleep.
+      _resetOwnedHttpClient();
+    }
+    unawaited(_probeAndRecover(fromResume: true));
+  }
+
+  void onAppPaused() {
+    _appForeground = false;
+    _cancelReconnectTimers();
+    _stopOfflineProbeTimer();
+  }
+
+  void dispose() {
+    _cancelReconnectTimers();
+    _stopOfflineProbeTimer();
+    _ownedClient?.close();
+    isOffline.dispose();
+    staticFeeds.dispose();
+    lastSyncAt.dispose();
+    offlineScheduleStatus.dispose();
+    resumeOnlineTick.dispose();
+  }
+
+  void _cancelReconnectTimers() {
+    for (final t in _reconnectTimers) {
+      t.cancel();
+    }
+    _reconnectTimers.clear();
+  }
+
+  void _ensureOfflineProbeTimer() {
+    if (!_appForeground || _offlineProbeTimer != null) return;
+    _offlineProbeTimer = Timer.periodic(const Duration(seconds: 12), (_) {
+      if (_appForeground && isOffline.value) {
+        unawaited(syncStaticVersion(force: true));
+      } else {
+        _stopOfflineProbeTimer();
+      }
+    });
+  }
+
+  void _stopOfflineProbeTimer() {
+    _offlineProbeTimer?.cancel();
+    _offlineProbeTimer = null;
+  }
+
+  Future<void> _probeAndRecover({required bool fromResume}) async {
+    final res = await syncStaticVersion(force: true);
+    if (res.online) {
+      _stopOfflineProbeTimer();
+      if (fromResume) {
+        resumeOnlineTick.value++;
+      }
+      return;
+    }
+
+    // Mobile radios (especially iOS/Android after screen lock) can take 1–3s to rebind sockets.
+    if (_appForeground) {
+      _reconnectTimers.add(
+        Timer(const Duration(milliseconds: 1500), () async {
+          if (!_appForeground || !isOffline.value) return;
+          _resetOwnedHttpClient();
+          final retry1 = await syncStaticVersion(force: true);
+          if (retry1.online) {
+            resumeOnlineTick.value++;
+          }
+        }),
+      );
+      _reconnectTimers.add(
+        Timer(const Duration(seconds: 4), () async {
+          if (!_appForeground || !isOffline.value) return;
+          _resetOwnedHttpClient();
+          final retry2 = await syncStaticVersion(force: true);
+          if (retry2.online) {
+            resumeOnlineTick.value++;
+          }
+        }),
+      );
+      _ensureOfflineProbeTimer();
+    }
+  }
+
+  void _markOnline() {
+    final wasOffline = isOffline.value;
+    isOffline.value = false;
+    _stopOfflineProbeTimer();
+    if (wasOffline) {
+      resumeOnlineTick.value++;
+    }
+  }
+
+  void _markOffline() {
+    isOffline.value = true;
+    if (_appForeground) {
+      _ensureOfflineProbeTimer();
+    }
   }
 
   bool _isConnectivityFailure(ApiException e) =>
       e.isNetworkError || (e.statusCode != null && e.statusCode! >= 500);
+
+  Uri _buildUri(String path, [Map<String, String>? query]) {
+    return Uri.parse('$baseUrl$path').replace(
+      queryParameters: query != null && query.isNotEmpty ? query : null,
+    );
+  }
+
+  Future<http.Response> _sendGet(
+    Uri uri, {
+    required Duration timeout,
+    Map<String, String>? headers,
+  }) async {
+    try {
+      return await _client.get(uri, headers: headers).timeout(timeout);
+    } on SocketException catch (e) {
+      if (_injectedClient == null) {
+        _resetOwnedHttpClient();
+        return await _client.get(uri, headers: headers).timeout(timeout);
+      }
+      throw ApiException('Brak połączenia z serwerem (${e.message})', isNetworkError: true);
+    } on http.ClientException catch (e) {
+      if (_injectedClient == null) {
+        _resetOwnedHttpClient();
+        return await _client.get(uri, headers: headers).timeout(timeout);
+      }
+      throw ApiException(e.message, isNetworkError: true);
+    }
+  }
 
   Future<Map<String, dynamic>> _getJson(
     String path, {
     Map<String, String>? query,
     Duration timeout = const Duration(seconds: 9),
   }) async {
-    final uri = Uri.parse('$baseUrl$path').replace(
-      queryParameters: query != null && query.isNotEmpty ? query : null,
-    );
+    final uri = _buildUri(path, query);
     try {
-      final res = await _client.get(uri).timeout(timeout);
+      final res = await _sendGet(uri, timeout: timeout);
       if (res.statusCode < 200 || res.statusCode >= 300) {
         String msg = res.reasonPhrase ?? 'Nieznany błąd';
         try {
@@ -100,51 +344,64 @@ class PksttApiClient {
           }
         } catch (_) {}
         if (res.statusCode < 500) {
-          isOffline.value = false;
+          _markOnline();
         } else {
-          isOffline.value = true;
+          _markOffline();
         }
         throw ApiException(msg, statusCode: res.statusCode);
       }
-      isOffline.value = false;
+      _markOnline();
       return jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
-    } on ApiException {
+    } on ApiException catch (e) {
+      if (_isConnectivityFailure(e)) {
+        _markOffline();
+      }
       rethrow;
     } on SocketException catch (e) {
-      isOffline.value = true;
+      _markOffline();
       throw ApiException('Brak połączenia z serwerem (${e.message})', isNetworkError: true);
     } on TimeoutException {
-      isOffline.value = true;
+      _markOffline();
       throw ApiException('Przekroczono czas oczekiwania na serwer', isNetworkError: true);
     } on http.ClientException catch (e) {
-      isOffline.value = true;
+      _markOffline();
       throw ApiException(e.message, isNetworkError: true);
     } catch (e) {
-      isOffline.value = true;
+      _markOffline();
       throw ApiException(e.toString(), isNetworkError: true);
     }
   }
 
-  /// Checks `/v1/meta` to detect whether static GTFS schedules changed on the backend.
-  /// Deduplicates concurrent calls and throttles repeated checks within 5 minutes unless [force] is true.
-  Future<StaticSyncResult> syncStaticVersion({bool force = false}) {
+  /// Checks `/v1/meta` BEFORE downloading static data to see if anything changed.
+  /// If a newer version exists (or no full offline schedule bundle is stored yet),
+  /// automatically triggers downloading `/v1/offline-bundle?format=gz`.
+  Future<StaticSyncResult> syncStaticVersion({
+    bool force = false,
+    bool downloadBundleIfNeeded = true,
+  }) {
     if (!force &&
+        !isOffline.value &&
         _lastMetaCheckedAt != null &&
         DateTime.now().difference(_lastMetaCheckedAt!) < _versionCheckInterval) {
       return Future.value(
         StaticSyncResult(
-          online: !isOffline.value,
+          online: true,
           updated: false,
           meta: _lastMeta,
         ),
       );
     }
-    return _inflightSync ??= _runStaticVersionSync().whenComplete(() {
+    return _inflightSync ??= _runStaticVersionSync(
+      downloadBundleIfNeeded: downloadBundleIfNeeded,
+    ).whenComplete(() {
       _inflightSync = null;
     });
   }
 
-  Future<StaticSyncResult> _runStaticVersionSync() async {
+  Future<StaticSyncResult> _runStaticVersionSync({
+    bool downloadBundleIfNeeded = true,
+  }) async {
+    await initOfflineBundle();
     try {
       final json = await _getJson('/v1/meta', timeout: const Duration(seconds: 7));
       final meta = MetaResponse.fromJson(json);
@@ -166,7 +423,23 @@ class PksttApiClient {
       staticFeeds.value = meta.staticFeeds;
       lastSyncAt.value = _lastMetaCheckedAt;
 
-      return StaticSyncResult(online: true, updated: updated, meta: meta);
+      var bundleDownloaded = false;
+      if (downloadBundleIfNeeded && serverVersion.isNotEmpty) {
+        final localBundleVer = _bundleDb?.version ?? await _bundleStore.readVersion() ?? '';
+        final needsBundle = _bundleDb == null || localBundleVer != serverVersion;
+        if (needsBundle) {
+          bundleDownloaded = await downloadOfflineScheduleBundle(
+            expectedVersion: serverVersion,
+          );
+        }
+      }
+
+      return StaticSyncResult(
+        online: true,
+        updated: updated || bundleDownloaded,
+        meta: meta,
+        bundleDownloaded: bundleDownloaded,
+      );
     } on ApiException {
       final cached = await _cache.readJson('meta', 'latest');
       if (cached != null) {
@@ -177,6 +450,67 @@ class PksttApiClient {
         return StaticSyncResult(online: false, updated: false, meta: meta);
       }
       return const StaticSyncResult(online: false, updated: false, meta: null);
+    }
+  }
+
+  /// Downloads `/v1/offline-bundle?format=gz` and indexes the full basic schedule locally.
+  Future<bool> downloadOfflineScheduleBundle({String? expectedVersion}) {
+    return _inflightBundleDownload ??= _performOfflineBundleDownload(expectedVersion)
+        .whenComplete(() {
+      _inflightBundleDownload = null;
+    });
+  }
+
+  Future<bool> _performOfflineBundleDownload(String? expectedVersion) async {
+    offlineScheduleStatus.value = offlineScheduleStatus.value.copyWith(
+      downloading: true,
+      clearError: true,
+    );
+
+    try {
+      final uri = _buildUri('/v1/offline-bundle', const {'format': 'gz'});
+      final res = await _sendGet(uri, timeout: const Duration(seconds: 35));
+      if (res.statusCode == 404) {
+        offlineScheduleStatus.value = offlineScheduleStatus.value.copyWith(
+          downloading: false,
+          unsupportedByBackend: true,
+        );
+        return false;
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        offlineScheduleStatus.value = offlineScheduleStatus.value.copyWith(
+          downloading: false,
+          error: 'Błąd pobierania paczki offline (HTTP ${res.statusCode})',
+        );
+        return false;
+      }
+
+      final bytes = res.bodyBytes;
+      final db = await OfflineScheduleDb.decodeGzipped(bytes);
+      final ver = db.version.isNotEmpty ? db.version : (expectedVersion ?? '');
+      await _bundleStore.writeBundle(ver, bytes);
+      _bundleDb = db;
+      _cachedAllGroups = db.stopGroups;
+      _cachedRoutes = db.routes;
+      if (ver.isNotEmpty) {
+        await _cache.writeActiveStaticVersion(ver);
+      }
+      _markOnline();
+      offlineScheduleStatus.value = OfflineScheduleStatus(
+        ready: true,
+        downloading: false,
+        version: ver,
+        sizeBytes: bytes.length,
+        routesCount: db.routes.length,
+        stopGroupsCount: db.stopGroups.length,
+      );
+      return true;
+    } catch (e) {
+      offlineScheduleStatus.value = offlineScheduleStatus.value.copyWith(
+        downloading: false,
+        error: e.toString(),
+      );
+      return false;
     }
   }
 
@@ -199,7 +533,8 @@ class PksttApiClient {
     var activeVersion = await _cache.readActiveStaticVersion() ?? '';
 
     if (cached != null && !forceRefresh) {
-      if (_lastMetaCheckedAt == null ||
+      if (isOffline.value ||
+          _lastMetaCheckedAt == null ||
           DateTime.now().difference(_lastMetaCheckedAt!) >= _versionCheckInterval) {
         final sync = await syncStaticVersion();
         activeVersion = sync.meta?.staticVersionKey ?? activeVersion;
@@ -228,7 +563,25 @@ class PksttApiClient {
     }
   }
 
+  Future<void> _ensureBundleLoadedForRead({bool forceRefresh = false}) async {
+    await initOfflineBundle();
+    if (forceRefresh) {
+      await syncStaticVersion(force: true);
+      return;
+    }
+    if (_bundleDb != null &&
+        (_lastMetaCheckedAt == null ||
+            DateTime.now().difference(_lastMetaCheckedAt!) >= _versionCheckInterval ||
+            isOffline.value)) {
+      await syncStaticVersion();
+    }
+  }
+
   Future<List<StopGroup>> fetchAllStopGroups({bool forceRefresh = false}) async {
+    await _ensureBundleLoadedForRead(forceRefresh: forceRefresh);
+    if (_bundleDb != null && (_bundleDb!.stopGroups.isNotEmpty)) {
+      return _bundleDb!.stopGroups;
+    }
     if (!forceRefresh && _cachedAllGroups != null) {
       return _cachedAllGroups!;
     }
@@ -270,8 +623,8 @@ class PksttApiClient {
           .toList();
     } on ApiException catch (e) {
       if (!_isConnectivityFailure(e)) rethrow;
-      // Offline fallback: calculate nearby stops from locally cached stop groups.
-      final all = _cachedAllGroups ?? await fetchAllStopGroups();
+      // Offline fallback: calculate nearby stops from full offline DB or cached stop groups.
+      final all = _bundleDb?.stopGroups ?? _cachedAllGroups ?? await fetchAllStopGroups();
       final origin = LatLng(lat, lon);
       final nearby = <StopGroup>[];
       for (final g in all) {
@@ -310,13 +663,26 @@ class PksttApiClient {
     String groupId, {
     bool forceRefresh = false,
   }) async {
-    final json = await _fetchStaticJson(
-      namespace: 'stop_detail',
-      key: groupId,
-      path: '/v1/stop-groups/${_encodeCanonicalSegment(groupId)}',
-      forceRefresh: forceRefresh,
-    );
-    return StopGroupDetail.fromJson(json);
+    await _ensureBundleLoadedForRead(forceRefresh: forceRefresh);
+    final localDetail = _bundleDb?.getStopGroupDetail(groupId);
+    if (localDetail != null && (!forceRefresh || isOffline.value)) {
+      return localDetail;
+    }
+
+    try {
+      final json = await _fetchStaticJson(
+        namespace: 'stop_detail',
+        key: groupId,
+        path: '/v1/stop-groups/${_encodeCanonicalSegment(groupId)}',
+        forceRefresh: forceRefresh,
+      );
+      return StopGroupDetail.fromJson(json);
+    } on ApiException catch (e) {
+      if (_isConnectivityFailure(e) && localDetail != null) {
+        return localDetail;
+      }
+      rethrow;
+    }
   }
 
   Future<List<DepartureItem>> fetchStopGroupDepartures(
@@ -325,13 +691,16 @@ class PksttApiClient {
     String operatorFilter = '',
     int limit = 50,
     int windowMinutes = 1440,
+    DateTime? at,
   }) async {
+    await initOfflineBundle();
+    final queryAt = at ?? DateTime.now();
     final sortedIds = [...?stopIds]..sort();
     final cacheKey = '$groupId|stops=${sortedIds.join(",")}|op=$operatorFilter';
     final query = <String, String>{
       'limit': limit.toString(),
       'window': windowMinutes.toString(),
-      'at': DateTime.now().toUtc().toIso8601String(),
+      'at': queryAt.toUtc().toIso8601String(),
     };
     if (stopIds != null && stopIds.isNotEmpty) {
       query['stop_ids'] = stopIds.join(',');
@@ -347,19 +716,35 @@ class PksttApiClient {
         timeout: const Duration(seconds: 7),
       );
       lastDeparturesFromCache = false;
-      unawaited(_cache.writeJson('departures', cacheKey, json));
+      if (at == null) {
+        unawaited(_cache.writeJson('departures', cacheKey, json));
+      }
       final list = (json['departures'] as List<dynamic>?) ?? const [];
       return list
           .map((e) => DepartureItem.fromJson(e as Map<String, dynamic>))
           .toList();
     } on ApiException catch (e) {
       if (!_isConnectivityFailure(e)) rethrow;
+
+      // Prefer computing directly from full local offline schedule DB so ANY stop works 24h offline.
+      final offlineList = _bundleDb?.getStopGroupDepartures(
+        groupId,
+        stopIds: stopIds,
+        operatorFilter: operatorFilter,
+        limit: limit,
+        windowMinutes: windowMinutes,
+        at: queryAt,
+      );
+      if (offlineList != null) {
+        lastDeparturesFromCache = true;
+        return offlineList;
+      }
+
       var cached = await _cache.readJson('departures', cacheKey);
-      // Fallback to broader unfiltered cache for the same stop group if exact filter missed.
       cached ??= await _cache.readJson('departures', '$groupId|stops=|op=');
       if (cached == null) rethrow;
 
-      final cutoff = DateTime.now().subtract(const Duration(minutes: 2));
+      final cutoff = queryAt.subtract(const Duration(minutes: 2));
       final list = (cached.data['departures'] as List<dynamic>?) ?? const [];
       final items = <DepartureItem>[];
       for (final raw in list) {
@@ -381,6 +766,10 @@ class PksttApiClient {
   }
 
   Future<List<RouteSummary>> fetchRoutes({bool forceRefresh = false}) async {
+    await _ensureBundleLoadedForRead(forceRefresh: forceRefresh);
+    if (_bundleDb != null && _bundleDb!.routes.isNotEmpty) {
+      return _bundleDb!.routes;
+    }
     if (!forceRefresh && _cachedRoutes != null) {
       return _cachedRoutes!;
     }
@@ -404,6 +793,16 @@ class PksttApiClient {
     String? stopId,
     bool forceRefresh = false,
   }) async {
+    await _ensureBundleLoadedForRead(forceRefresh: forceRefresh);
+    final localTimetable = _bundleDb?.getRouteTimetable(
+      routeId,
+      directionId: directionId,
+      stopId: stopId,
+    );
+    if (localTimetable != null && (!forceRefresh || isOffline.value)) {
+      return localTimetable;
+    }
+
     final query = <String, String>{};
     if (directionId != null) {
       query['direction_id'] = directionId.toString();
@@ -412,14 +811,21 @@ class PksttApiClient {
       query['stop_id'] = stopId;
     }
     final key = '$routeId|dir=${directionId ?? "default"}|stop=${stopId ?? ""}';
-    final json = await _fetchStaticJson(
-      namespace: 'timetable',
-      key: key,
-      path: '/v1/routes/${_encodeCanonicalSegment(routeId)}/timetable',
-      query: query,
-      forceRefresh: forceRefresh,
-    );
-    return RouteTimetableResponse.fromJson(json);
+    try {
+      final json = await _fetchStaticJson(
+        namespace: 'timetable',
+        key: key,
+        path: '/v1/routes/${_encodeCanonicalSegment(routeId)}/timetable',
+        query: query,
+        forceRefresh: forceRefresh,
+      );
+      return RouteTimetableResponse.fromJson(json);
+    } on ApiException catch (e) {
+      if (_isConnectivityFailure(e) && localTimetable != null) {
+        return localTimetable;
+      }
+      rethrow;
+    }
   }
 
   Future<TripResponse> fetchTrip(
@@ -427,6 +833,7 @@ class PksttApiClient {
     String? serviceDate,
     bool includeShape = true,
   }) async {
+    await initOfflineBundle();
     final query = <String, String>{
       'include_shape': includeShape.toString(),
     };
@@ -446,16 +853,24 @@ class PksttApiClient {
     } on ApiException catch (e) {
       if (!_isConnectivityFailure(e)) rethrow;
       final cached = await _cache.readJson('trips', cacheKey);
-      if (cached == null) rethrow;
-      final sanitized = Map<String, dynamic>.from(cached.data);
-      sanitized['vehicle'] = null;
-      if (sanitized['trip'] is Map<String, dynamic>) {
-        final t = Map<String, dynamic>.from(sanitized['trip'] as Map<String, dynamic>);
-        t['has_live_location'] = false;
-        sanitized['trip'] = t;
+      if (cached != null) {
+        final sanitized = Map<String, dynamic>.from(cached.data);
+        sanitized['vehicle'] = null;
+        if (sanitized['trip'] is Map<String, dynamic>) {
+          final t = Map<String, dynamic>.from(sanitized['trip'] as Map<String, dynamic>);
+          t['has_live_location'] = false;
+          sanitized['trip'] = t;
+        }
+        lastTripFromCache = true;
+        return TripResponse.fromJson(sanitized);
       }
-      lastTripFromCache = true;
-      return TripResponse.fromJson(sanitized);
+
+      final offlineTrip = _bundleDb?.getTrip(tripId, serviceDate: serviceDate);
+      if (offlineTrip != null) {
+        lastTripFromCache = true;
+        return offlineTrip;
+      }
+      rethrow;
     }
   }
 

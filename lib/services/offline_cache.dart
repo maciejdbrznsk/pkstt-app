@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -203,5 +204,107 @@ class InMemoryOfflineCacheStore implements OfflineCacheStore {
   Future<void> clearAll() async {
     _version = null;
     _entries.clear();
+  }
+}
+
+/// Persistent binary storage for the full offline schedule bundle (.json.gz).
+abstract interface class OfflineBundleStore {
+  Future<String?> readVersion();
+  Future<Uint8List?> readBundleBytes();
+  Future<void> writeBundle(String version, Uint8List gzBytes);
+  Future<int> totalBytes();
+  Future<void> clear();
+}
+
+class DiskOfflineBundleStore implements OfflineBundleStore {
+  DiskOfflineBundleStore(this.rootDir);
+
+  final Directory rootDir;
+
+  static Future<DiskOfflineBundleStore> createDefault() async {
+    final support = await getApplicationSupportDirectory();
+    final dir = Directory(p.join(support.path, 'pkstt_offline_db'));
+    await dir.create(recursive: true);
+    return DiskOfflineBundleStore(dir);
+  }
+
+  File get _dataFile => File(p.join(rootDir.path, 'offline_bundle.json.gz'));
+  File get _versionFile => File(p.join(rootDir.path, 'offline_bundle.ver'));
+
+  @override
+  Future<String?> readVersion() async {
+    try {
+      if (!await _versionFile.exists()) return null;
+      final v = (await _versionFile.readAsString()).trim();
+      return v.isEmpty ? null : v;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<Uint8List?> readBundleBytes() async {
+    try {
+      if (!await _dataFile.exists()) return null;
+      return await _dataFile.readAsBytes();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> writeBundle(String version, Uint8List gzBytes) async {
+    await rootDir.create(recursive: true);
+    final tmpData = File('${_dataFile.path}.tmp');
+    await tmpData.writeAsBytes(gzBytes, flush: true);
+    if (await _dataFile.exists()) {
+      await _dataFile.delete();
+    }
+    await tmpData.rename(_dataFile.path);
+    await _versionFile.writeAsString(version, flush: true);
+  }
+
+  @override
+  Future<int> totalBytes() async {
+    try {
+      if (!await _dataFile.exists()) return 0;
+      return await _dataFile.length();
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  @override
+  Future<void> clear() async {
+    try {
+      if (await _dataFile.exists()) await _dataFile.delete();
+      if (await _versionFile.exists()) await _versionFile.delete();
+    } catch (_) {}
+  }
+}
+
+class InMemoryOfflineBundleStore implements OfflineBundleStore {
+  String? _version;
+  Uint8List? _bytes;
+
+  @override
+  Future<String?> readVersion() async => _version;
+
+  @override
+  Future<Uint8List?> readBundleBytes() async => _bytes;
+
+  @override
+  Future<void> writeBundle(String version, Uint8List gzBytes) async {
+    _version = version;
+    _bytes = gzBytes;
+  }
+
+  @override
+  Future<int> totalBytes() async => _bytes?.length ?? 0;
+
+  @override
+  Future<void> clear() async {
+    _version = null;
+    _bytes = null;
   }
 }

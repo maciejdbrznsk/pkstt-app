@@ -4,10 +4,12 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import '../app_scope.dart';
 import '../models/transit_models.dart';
+import '../services/api_client.dart';
 import '../services/map_tile_cache.dart';
 import '../theme/one_ui_theme.dart';
 import '../utils/transit_format.dart';
 import '../widgets/one_ui_widgets.dart';
+import 'departures_screen.dart';
 import 'route_timetable_board_screen.dart';
 
 /// mobileMPK-style live trip view with dual vertical tracks:
@@ -48,6 +50,7 @@ class _TripTrackerScreenState extends State<TripTrackerScreen> {
   DateTime _now = DateTime.now();
   Timer? _refreshTimer;
   Timer? _clockTimer;
+  PksttApiClient? _api;
 
   @override
   void initState() {
@@ -62,7 +65,25 @@ class _TripTrackerScreenState extends State<TripTrackerScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final api = AppScope.of(context).api;
+    if (_api != api) {
+      _api?.resumeOnlineTick.removeListener(_onResumeOnline);
+      _api = api;
+      _api!.resumeOnlineTick.addListener(_onResumeOnline);
+    }
+  }
+
+  void _onResumeOnline() {
+    if (mounted) {
+      _load(silent: true);
+    }
+  }
+
+  @override
   void dispose() {
+    _api?.resumeOnlineTick.removeListener(_onResumeOnline);
     _refreshTimer?.cancel();
     _clockTimer?.cancel();
     _stopsScrollController.dispose();
@@ -268,8 +289,8 @@ class _TripTrackerScreenState extends State<TripTrackerScreen> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final screenH = MediaQuery.sizeOf(context).height;
-        final maxSafeMapH = (constraints.maxHeight - 210).clamp(200.0, 560.0);
-        final mapHeight = (screenH * 0.54).clamp(200.0, maxSafeMapH);
+        final maxSafeMapH = (constraints.maxHeight - 250).clamp(160.0, 360.0);
+        final mapHeight = (screenH * 0.36).clamp(160.0, maxSafeMapH);
 
         return Column(
           children: [
@@ -400,17 +421,12 @@ class _TripTrackerScreenState extends State<TripTrackerScreen> {
                             rowHeight: _rowHeight,
                             highlightStopId: widget.highlightStopId,
                             routeColor: routeAccent,
-                            onStopTap: (stop) {
-                              Navigator.of(context).push(
-                                MaterialPageRoute(
-                                  builder: (_) => RouteTimetableBoardScreen(
-                                    routeId: trip.routeId,
-                                    directionId: trip.directionId,
-                                    stopId: stop.stopId,
-                                  ),
-                                ),
-                              );
-                            },
+                            onStopTap: (stop) => _openStopSchedule(
+                              context,
+                              stop,
+                              routeId: trip.routeId,
+                              directionId: trip.directionId,
+                            ),
                           ),
                         ),
                       ),
@@ -872,18 +888,15 @@ class _TripFullScreenMapScreenState extends State<TripFullScreenMapScreen> {
                       ),
                       TextButton(
                         onPressed: () {
-                          final stopId = _selectedStop!.stopId;
-                          Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => RouteTimetableBoardScreen(
-                                routeId: trip.routeId,
-                                directionId: trip.directionId,
-                                stopId: stopId,
-                              ),
-                            ),
+                          final stop = _selectedStop!;
+                          _openStopSchedule(
+                            context,
+                            stop,
+                            routeId: trip.routeId,
+                            directionId: trip.directionId,
                           );
                         },
-                        child: const Text('Tabliczka'),
+                        child: const Text('Rozkład'),
                       ),
                       IconButton(
                         icon: Icon(Icons.close_rounded, size: 18, color: p.inkSecondary),
@@ -1302,4 +1315,34 @@ class _TripStopRow extends StatelessWidget {
       ),
     );
   }
+}
+
+void _openStopSchedule(
+  BuildContext context,
+  TripStopCall stop, {
+  required String routeId,
+  required int directionId,
+}) {
+  if (stop.groupId.isNotEmpty) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => DeparturesScreen(
+          groupId: stop.groupId,
+          title: stop.stopName,
+          bayId: stop.platformCode.isNotEmpty ? stop.platformCode : stop.stopId,
+          stopIds: [stop.stopId],
+        ),
+      ),
+    );
+    return;
+  }
+  Navigator.of(context).push(
+    MaterialPageRoute(
+      builder: (_) => RouteTimetableBoardScreen(
+        routeId: routeId,
+        directionId: directionId,
+        stopId: stop.stopId,
+      ),
+    ),
+  );
 }

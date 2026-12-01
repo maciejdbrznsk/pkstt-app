@@ -1,0 +1,40 @@
+{
+  "name": "PKSTT Rzeszów",
+  "subtitle": "Rozkłady jazdy ZTM/MPK i MKS/PKS Rzeszów na żywo i offline",
+  "description": "Oficjalne źródło aplikacji PKSTT Rzeszów dla AltStore i SideStore. Zapewnia dostęp do najnowszych wydań iOS bez utraty zapisanych przystanków i linii.",
+  "identifier": "pl.maciejdbrznsk.pkstt.source",
+  "sourceURL": "https://raw.githubusercontent.com/maciejdbrznsk/pkstt-app/main/altstore/source.json",
+  "website": "https://github.com/maciejdbrznsk/pkstt-app",
+  "tintColor": "#0381FE",
+  "apps": [
+    {
+      "name": "PKSTT Rzeszów",
+      "bundleIdentifier": "pl.maciejdbrznsk.pkstt",
+      "developerName": "maciejdbrznsk",
+      "subtitle": "Rozkłady MPK i PKS Rzeszów na żywo (2 linie trasy) + tryb offline",
+      "localizedDescription": "Aplikacja komunikacji miejskiej i podmiejskiej dla Rzeszowa (ZTM/MPK oraz MKS/PKS):\n• Rozkład jazdy przystanków i tabliczki linii z podziałem na dni.\n• Śledzenie kursu w stylu mobileMPK (planowa i rzeczywista pozycja GPS).\n• Mapa OpenStreetMap z trwałym cache i zapisywanym filtrem linii.\n• Pełny podstawowy rozkład jazdy przechowywany lokalnie offline.",
+      "iconURL": "https://raw.githubusercontent.com/maciejdbrznsk/pkstt-app/main/ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png",
+      "tintColor": "#0381FE",
+      "category": "utilities",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "1.0.0",
+          "buildVersion": "1",
+          "date": "2026-12-01T19:00:00Z",
+          "localizedDescription": "Pierwsze wydanie PKSTT Rzeszów z pełnym trybem offline, ulubionymi liniami i filtrem mapy.",
+          "downloadURL": "https://github.com/maciejdbrznsk/pkstt-app/releases/download/v1.0.0+1/pkstt-ios.ipa",
+          "size": 0,
+          "minOSVersion": "15.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSLocationWhenInUseUsageDescription": "Aplikacja wykorzystuje Twoją lokalizację do wskazywania pobliskich przystanków oraz pozycji na mapie."
+        }
+      }
+    }
+  ],
+  "news": []
+}

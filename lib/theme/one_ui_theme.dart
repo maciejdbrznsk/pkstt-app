@@ -292,6 +292,8 @@ class ThemeController extends ChangeNotifier {
     _showBusPlate = _prefs.getBool(_showBusPlateKey) ?? true;
     _showBusBrigade = _prefs.getBool(_showBusBrigadeKey) ?? true;
     _showBusLowFloor = _prefs.getBool(_showBusLowFloorKey) ?? true;
+    _mapOperatorFilter = _prefs.getString(_mapOperatorFilterKey) ?? '';
+    _mapSelectedLines = (_prefs.getStringList(_mapSelectedLinesKey) ?? const []).toSet();
   }
 
   static const _themeModeKey = 'pkstt_theme_mode';
@@ -302,6 +304,8 @@ class ThemeController extends ChangeNotifier {
   static const _showBusPlateKey = 'pkstt_show_bus_plate';
   static const _showBusBrigadeKey = 'pkstt_show_bus_brigade';
   static const _showBusLowFloorKey = 'pkstt_show_bus_low_floor';
+  static const _mapOperatorFilterKey = 'pkstt_map_operator_filter';
+  static const _mapSelectedLinesKey = 'pkstt_map_selected_lines_v1';
 
   final SharedPreferences _prefs;
   late ThemeMode _themeMode;
@@ -312,6 +316,8 @@ class ThemeController extends ChangeNotifier {
   late bool _showBusPlate;
   late bool _showBusBrigade;
   late bool _showBusLowFloor;
+  late String _mapOperatorFilter;
+  late Set<String> _mapSelectedLines;
 
   ThemeMode get themeMode => _themeMode;
   bool get useDynamicColor => _useDynamicColor;
@@ -321,11 +327,35 @@ class ThemeController extends ChangeNotifier {
   bool get showBusPlate => _showBusPlate;
   bool get showBusBrigade => _showBusBrigade;
   bool get showBusLowFloor => _showBusLowFloor;
+  String get mapOperatorFilter => _mapOperatorFilter;
+  Set<String> get mapSelectedLines => Set.unmodifiable(_mapSelectedLines);
+
+  static String mapLineKey(String operatorId, String shortName) =>
+      '$operatorId:${shortName.trim().toUpperCase()}';
 
   bool get displayBusNumber => _showAdvancedBusInfo && _showBusNumber;
   bool get displayBusPlate => _showAdvancedBusInfo && _showBusPlate;
   bool get displayBusBrigade => _showAdvancedBusInfo && _showBusBrigade;
   bool get displayBusLowFloor => _showAdvancedBusInfo && _showBusLowFloor;
+
+  Future<void> setMapOperatorFilter(String op) async {
+    if (_mapOperatorFilter == op) return;
+    _mapOperatorFilter = op;
+    await _prefs.setString(_mapOperatorFilterKey, op);
+    notifyListeners();
+  }
+
+  Future<void> setMapSelectedLines(Set<String> lines) async {
+    final normalized = lines.toSet();
+    if (_mapSelectedLines.length == normalized.length &&
+        _mapSelectedLines.containsAll(normalized)) {
+      return;
+    }
+    _mapSelectedLines = normalized;
+    final sorted = normalized.toList()..sort();
+    await _prefs.setStringList(_mapSelectedLinesKey, sorted);
+    notifyListeners();
+  }
 
   Future<void> setThemeMode(ThemeMode mode) async {
     if (_themeMode == mode) return;

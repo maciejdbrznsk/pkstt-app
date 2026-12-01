@@ -68,6 +68,7 @@ class _RouteDirectionStopScreenState extends State<RouteDirectionStopScreen> {
   @override
   Widget build(BuildContext context) {
     final p = context.oneUi;
+    final favorites = AppScope.of(context).favorites;
     final accent = lineBadgeColor(
       p,
       operatorId: widget.route.operatorId,
@@ -113,6 +114,20 @@ class _RouteDirectionStopScreenState extends State<RouteDirectionStopScreen> {
           ],
         ),
         actions: [
+          ListenableBuilder(
+            listenable: favorites,
+            builder: (ctx, _) {
+              final isFav = favorites.isRouteFavorite(widget.route.id);
+              return IconButton(
+                tooltip: isFav ? 'Usuń linię z ulubionych' : 'Dodaj linię do ulubionych',
+                icon: Icon(
+                  isFav ? Icons.star_rounded : Icons.star_border_rounded,
+                  color: isFav ? p.warnAmber : p.ink,
+                ),
+                onPressed: () => favorites.toggleRoute(widget.route),
+              );
+            },
+          ),
           IconButton(
             tooltip: 'Odśwież',
             icon: Icon(Icons.refresh_rounded, color: p.ink),

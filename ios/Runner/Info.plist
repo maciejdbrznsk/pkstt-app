@@ -10,6 +10,11 @@
 	<string>PKSTT Rzeszów</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Aplikacja wykorzystuje Twoją lokalizację do wskazywania pobliskich przystanków oraz pozycji na mapie.</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>sidestore</string>
+		<string>altstore</string>
+	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>

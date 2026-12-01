@@ -288,6 +288,8 @@ class _StopsBrowserScreenState extends State<StopsBrowserScreen> {
                               ? DeparturesScreen(
                                   groupId: f.groupId,
                                   title: f.title,
+                                  bayId: f.bayId,
+                                  subtitle: f.subtitle,
                                   stopIds: f.stopIds,
                                   operators: f.operators,
                                 )

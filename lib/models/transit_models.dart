@@ -798,13 +798,16 @@ class MetaResponse {
     required this.timezone,
     required this.staticFeeds,
     required this.realtimeFeeds,
+    this.explicitStaticVersion = '',
   });
 
   final String timezone;
   final List<StaticFeedStatus> staticFeeds;
   final List<RealtimeFeedStatus> realtimeFeeds;
+  final String explicitStaticVersion;
 
   String get staticVersionKey {
+    if (explicitStaticVersion.isNotEmpty) return explicitStaticVersion;
     if (staticFeeds.isEmpty) return '';
     final sorted = [...staticFeeds]..sort((a, b) => a.feed.compareTo(b.feed));
     return sorted
@@ -817,6 +820,7 @@ class MetaResponse {
     final rList = (json['realtime_feeds'] as List<dynamic>?) ?? const [];
     return MetaResponse(
       timezone: (json['timezone'] ?? '') as String,
+      explicitStaticVersion: (json['static_version'] ?? '') as String,
       staticFeeds: sList
           .map((e) => StaticFeedStatus.fromJson(e as Map<String, dynamic>))
           .toList(),
@@ -895,6 +899,46 @@ class FavoriteStop {
       bayId: json['bay_id'] as String?,
       stopIds: ((json['stop_ids'] as List<dynamic>?) ?? const [])
           .cast<String>(),
+    );
+  }
+}
+
+class FavoriteRoute {
+  const FavoriteRoute({
+    required this.routeId,
+    required this.operatorId,
+    required this.shortName,
+    required this.longName,
+  });
+
+  final String routeId;
+  final String operatorId;
+  final String shortName;
+  final String longName;
+
+  RouteSummary toRouteSummary() => RouteSummary(
+        id: routeId,
+        operatorId: operatorId,
+        shortName: shortName,
+        longName: longName,
+        routeType: 3,
+        color: '',
+        textColor: '',
+      );
+
+  Map<String, dynamic> toJson() => {
+        'route_id': routeId,
+        'operator': operatorId,
+        'short_name': shortName,
+        'long_name': longName,
+      };
+
+  factory FavoriteRoute.fromJson(Map<String, dynamic> json) {
+    return FavoriteRoute(
+      routeId: (json['route_id'] ?? '') as String,
+      operatorId: (json['operator'] ?? '') as String,
+      shortName: (json['short_name'] ?? '') as String,
+      longName: (json['long_name'] ?? '') as String,
     );
   }
 }

@@ -78,6 +78,7 @@ class _RoutesListScreenState extends State<RoutesListScreen> {
   @override
   Widget build(BuildContext context) {
     final p = context.oneUi;
+    final favorites = AppScope.of(context).favorites;
     final filtered = _filtered;
     final ztmRoutes = filtered.where((r) => r.operatorId == 'ztm').toList();
     final mksRoutes = filtered
@@ -129,62 +130,121 @@ class _RoutesListScreenState extends State<RoutesListScreen> {
               ),
             ),
           )
-        else if (filtered.isEmpty)
-          const SliverPadding(
-            padding: EdgeInsets.all(16),
-            sliver: SliverToBoxAdapter(
-              child: OneUiStatusCard(
-                icon: Icons.search_off_rounded,
-                title: 'Brak pasujących linii',
-                message: 'Zmień wyszukiwanie lub filtr przewoźnika.',
-              ),
-            ),
-          )
-        else ...[
-          if (ztmRoutes.isNotEmpty) ...[
-            SliverToBoxAdapter(
-              child: OneUiSectionLabel('MPK / ZTM RZESZÓW (${ztmRoutes.length})'),
-            ),
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              sliver: SliverToBoxAdapter(
-                child: _UniformRoutesGridCard(routes: ztmRoutes, onTap: _openRoute),
-              ),
-            ),
-          ],
-          if (mksRoutes.isNotEmpty) ...[
-            SliverToBoxAdapter(
-              child: OneUiSectionLabel('MKS RZESZÓW (${mksRoutes.length})'),
-            ),
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              sliver: SliverToBoxAdapter(
-                child: _UniformRoutesGridCard(routes: mksRoutes, onTap: _openRoute),
-              ),
-            ),
-          ],
-          if (pksRoutes.isNotEmpty) ...[
-            SliverToBoxAdapter(
-              child: OneUiSectionLabel('PKS RZESZÓW (${pksRoutes.length})'),
-            ),
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              sliver: SliverToBoxAdapter(
-                child: _UniformRoutesGridCard(routes: pksRoutes, onTap: _openRoute),
-              ),
-            ),
-          ],
-        ],
+        else
+          ListenableBuilder(
+            listenable: favorites,
+            builder: (ctx, _) {
+              final favRoutes = favorites.routes
+                  .where(
+                    (f) =>
+                        (_operatorFilter.isEmpty || f.operatorId == _operatorFilter) &&
+                        (_query.isEmpty ||
+                            foldPolish(f.shortName).contains(foldPolish(_query)) ||
+                            foldPolish(f.longName).contains(foldPolish(_query))),
+                  )
+                  .map((f) => f.toRouteSummary())
+                  .toList();
+
+              if (filtered.isEmpty && favRoutes.isEmpty) {
+                return const SliverPadding(
+                  padding: EdgeInsets.all(16),
+                  sliver: SliverToBoxAdapter(
+                    child: OneUiStatusCard(
+                      icon: Icons.search_off_rounded,
+                      title: 'Brak pasujących linii',
+                      message: 'Zmień wyszukiwanie lub filtr przewoźnika.',
+                    ),
+                  ),
+                );
+              }
+
+              return SliverMainAxisGroup(
+                slivers: [
+                  if (favRoutes.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: OneUiSectionLabel('ULUBIONE LINIE (${favRoutes.length})'),
+                    ),
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      sliver: SliverToBoxAdapter(
+                        child: _UniformRoutesGridCard(
+                          routes: favRoutes,
+                          favoriteIds: {for (final f in favorites.routes) f.routeId},
+                          onTap: _openRoute,
+                          onLongPress: (r) => favorites.toggleRoute(r),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (ztmRoutes.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: OneUiSectionLabel('MPK / ZTM RZESZÓW (${ztmRoutes.length})'),
+                    ),
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      sliver: SliverToBoxAdapter(
+                        child: _UniformRoutesGridCard(
+                          routes: ztmRoutes,
+                          favoriteIds: {for (final f in favorites.routes) f.routeId},
+                          onTap: _openRoute,
+                          onLongPress: (r) => favorites.toggleRoute(r),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (mksRoutes.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: OneUiSectionLabel('MKS RZESZÓW (${mksRoutes.length})'),
+                    ),
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      sliver: SliverToBoxAdapter(
+                        child: _UniformRoutesGridCard(
+                          routes: mksRoutes,
+                          favoriteIds: {for (final f in favorites.routes) f.routeId},
+                          onTap: _openRoute,
+                          onLongPress: (r) => favorites.toggleRoute(r),
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (pksRoutes.isNotEmpty) ...[
+                    SliverToBoxAdapter(
+                      child: OneUiSectionLabel('PKS RZESZÓW (${pksRoutes.length})'),
+                    ),
+                    SliverPadding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      sliver: SliverToBoxAdapter(
+                        child: _UniformRoutesGridCard(
+                          routes: pksRoutes,
+                          favoriteIds: {for (final f in favorites.routes) f.routeId},
+                          onTap: _openRoute,
+                          onLongPress: (r) => favorites.toggleRoute(r),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
       ],
     );
   }
 }
 
 class _UniformRoutesGridCard extends StatelessWidget {
-  const _UniformRoutesGridCard({required this.routes, required this.onTap});
+  const _UniformRoutesGridCard({
+    required this.routes,
+    required this.favoriteIds,
+    required this.onTap,
+    required this.onLongPress,
+  });
 
   final List<RouteSummary> routes;
+  final Set<String> favoriteIds;
   final ValueChanged<RouteSummary> onTap;
+  final ValueChanged<RouteSummary> onLongPress;
 
   @override
   Widget build(BuildContext context) {
@@ -205,6 +265,7 @@ class _UniformRoutesGridCard extends StatelessWidget {
           final r = routes[i];
           final night = isNightLine(r.operatorId, r.shortName);
           final isZtm = r.operatorId == 'ztm';
+          final isFav = favoriteIds.contains(r.id);
           final markerColor = night
               ? p.ink
               : (isZtm ? p.ztmOrange : p.pksBlue);
@@ -218,6 +279,7 @@ class _UniformRoutesGridCard extends StatelessWidget {
             clipBehavior: Clip.antiAlias,
             child: InkWell(
               onTap: () => onTap(r),
+              onLongPress: () => onLongPress(r),
               borderRadius: BorderRadius.circular(16),
               child: Container(
                 decoration: BoxDecoration(
@@ -225,45 +287,57 @@ class _UniformRoutesGridCard extends StatelessWidget {
                   border: Border.all(color: p.divider, width: 0.9),
                 ),
                 padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                child: Stack(
                   children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            color: night ? p.ztmOrange : markerColor,
-                            shape: BoxShape.circle,
+                    Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: night ? p.ztmOrange : markerColor,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Text(
+                                tag,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.3,
+                                  color: markerColor,
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          tag,
-                          style: TextStyle(
-                            fontSize: 9.5,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 0.3,
-                            color: markerColor,
+                          const SizedBox(height: 2),
+                          Text(
+                            r.shortName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -0.3,
+                              color: p.ink,
+                            ),
                           ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      r.shortName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -0.3,
-                        color: p.ink,
+                        ],
                       ),
                     ),
+                    if (isFav)
+                      Positioned(
+                        top: 0,
+                        right: 0,
+                        child: Icon(Icons.star_rounded, size: 12, color: p.warnAmber),
+                      ),
                   ],
                 ),
               ),

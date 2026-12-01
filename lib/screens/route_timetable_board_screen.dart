@@ -82,6 +82,7 @@ class _RouteTimetableBoardScreenState extends State<RouteTimetableBoardScreen> {
   @override
   Widget build(BuildContext context) {
     final p = context.oneUi;
+    final favorites = AppScope.of(context).favorites;
     final data = _data;
     final stopName = data?.selectedStop?.name ?? 'Tabliczka przystankowa';
     final lineName = data?.route.shortName ?? '';
@@ -92,6 +93,21 @@ class _RouteTimetableBoardScreenState extends State<RouteTimetableBoardScreen> {
       expandedHeight: 136,
       onRefresh: _load,
       actions: [
+        if (data != null)
+          ListenableBuilder(
+            listenable: favorites,
+            builder: (ctx, _) {
+              final isFav = favorites.isRouteFavorite(data.route.id);
+              return IconButton(
+                tooltip: isFav ? 'Usuń linię z ulubionych' : 'Dodaj linię do ulubionych',
+                icon: Icon(
+                  isFav ? Icons.star_rounded : Icons.star_border_rounded,
+                  color: isFav ? p.warnAmber : p.ink,
+                ),
+                onPressed: () => favorites.toggleRoute(data.route),
+              );
+            },
+          ),
         if (data?.selectedStop != null && data!.selectedStop!.groupId.isNotEmpty)
           IconButton(
             tooltip: 'Odjazdy na żywo ze słupka',
@@ -103,6 +119,7 @@ class _RouteTimetableBoardScreenState extends State<RouteTimetableBoardScreen> {
                   builder: (_) => DeparturesScreen(
                     groupId: st.groupId,
                     title: st.name,
+                    bayId: st.platformCode.isNotEmpty ? st.platformCode : st.stopId,
                     stopIds: [st.stopId],
                   ),
                 ),

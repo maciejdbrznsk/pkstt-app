@@ -48,6 +48,15 @@ Jeśli korzystasz z własnej instancji backendu, ustaw odpowiedni adres w `Pkstt
    flutter build appbundle --release
    ```
 
+## Aktualizacje, zachowanie danych i iOS (SideStore / AltStore)
+
+- **Zachowanie danych przy aktualizacjach (Android):** ulubione przystanki, ulubione linie, filtry mapy oraz zapisany rozkład offline pozostają nienaruszone przy aktualizacji, jeśli nowy APK ma wyższy `versionCode` (`+2`, `+3` w `pubspec.yaml`) i jest podpisany **tym samym kluczem** (`android/key.properties` / `upload-keystore.jks`). Aplikacja dodatkowo oferuje eksport/import kopii ulubionych w **Ustawienia → Kopia ulubionych**.
+- **Aktualizacje wewnątrz aplikacji (Android):** aplikacja sprawdza najnowsze wydanie na GitHub Releases i umożliwia pobranie APK w tle z uruchomieniem instalatora (lub przypomnienie później / pominięcie wersji).
+- **SideStore / AltStore (iOS):** dodaj źródło poniżej w SideStore lub AltStore, aby pobierać aktualizacje bez ponownego szukania pliku IPA:
+  ```
+  https://raw.githubusercontent.com/maciejdbrznsk/pkstt-app/main/altstore/source.json
+  ```
+
 ## Dane zewnętrzne i licencje
 
 - Rozkłady jazdy i dane GTFS-RT pochodzą z API [pkstt-backend](https://github.com/maciejdbrznsk/pkstt-backend) opartego na otwartych danych ZTM i PKS Rzeszów (`kmrzeszow.live/otwartedane`).

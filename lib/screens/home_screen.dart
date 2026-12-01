@@ -1,13 +1,17 @@
 import 'dart:async';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../app_scope.dart';
 import '../models/transit_models.dart';
 import '../services/api_client.dart';
+import '../services/app_updater.dart';
+import '../services/favorites_store.dart';
 import '../services/map_tile_cache.dart';
 import '../theme/one_ui_theme.dart';
 import '../widgets/one_ui_widgets.dart';
 import 'departures_screen.dart';
 import 'live_map_screen.dart';
+import 'route_direction_stop_screen.dart';
 import 'routes_list_screen.dart';
 import 'stop_bays_screen.dart';
 import 'stops_browser_screen.dart';
@@ -20,35 +24,63 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
+class _HomeScreenState extends State<HomeScreen> {
   List<RealtimeFeedStatus> _feeds = const [];
   int _alertCount = 0;
   bool _initialSyncTriggered = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-  }
+  PksttApiClient? _api;
 
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+    _api?.resumeOnlineTick.removeListener(_onResumeOnline);
     super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _refreshMeta();
-    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final api = AppScope.of(context).api;
+    if (_api != api) {
+      _api?.resumeOnlineTick.removeListener(_onResumeOnline);
+      _api = api;
+      _api!.resumeOnlineTick.addListener(_onResumeOnline);
+    }
     if (!_initialSyncTriggered) {
       _initialSyncTriggered = true;
+      _refreshMeta();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _checkAppUpdateOnStart();
+      });
+    }
+  }
+
+  Future<void> _checkAppUpdateOnStart() async {
+    final updater = AppScope.of(context).updater;
+    if (updater == null) return;
+    final res = await updater.checkForUpdate();
+    if (!mounted) return;
+    if (res.status == AppUpdateCheckStatus.updateAvailable && res.release != null) {
+      await _showUpdateDialog(res.release!, res.currentVersion, updater);
+    }
+  }
+
+  Future<void> _showUpdateDialog(
+    AppUpdateRelease release,
+    AppVersionTag currentVersion,
+    AppUpdater updater,
+  ) {
+    return showDialog<void>(
+      context: context,
+      builder: (ctx) => _AppUpdateDialog(
+        release: release,
+        currentVersion: currentVersion,
+        updater: updater,
+      ),
+    );
+  }
+
+  void _onResumeOnline() {
+    if (mounted) {
       _refreshMeta();
     }
   }
@@ -67,7 +99,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _feeds = sync.online ? (sync.meta?.realtimeFeeds ?? const []) : const [];
         _alertCount = alerts.length;
       });
-      if (sync.updated) {
+      if (sync.bundleDownloaded) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Zaktualizowano pełny rozkład jazdy offline'),
+            behavior: SnackBarBehavior.floating,
+            duration: Duration(seconds: 3),
+          ),
+        );
+      } else if (sync.updated) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Zaktualizowano lokalny rozkład jazdy'),
@@ -76,7 +116,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           ),
         );
       }
-      if (sync.online) {
+      if (sync.online && !scope.api.offlineScheduleStatus.value.ready) {
         unawaited(_warmFavoriteCaches(scope));
       }
     } catch (_) {
@@ -103,11 +143,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      useSafeArea: true,
       showDragHandle: true,
       builder: (ctx) => _ThemeSettingsSheet(
         controller: scope.themeController,
         api: scope.api,
+        favorites: scope.favorites,
+        updater: scope.updater,
         onSchedulesSynced: _refreshMeta,
+        onUpdateAvailable: (release, current) {
+          if (!mounted) return;
+          _showUpdateDialog(release, current, scope.updater!);
+        },
       ),
     );
   }
@@ -117,23 +164,39 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     final p = context.oneUi;
     showModalBottomSheet<void>(
       context: context,
+      useSafeArea: true,
       showDragHandle: true,
       isScrollControlled: true,
-      builder: (ctx) => FutureBuilder<List<ServiceAlert>>(
-        future: api.fetchAlerts(),
-        builder: (ctx, snap) {
-          return SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Komunikaty przewoźników',
-                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: p.ink),
-                  ),
-                  const SizedBox(height: 12),
+      builder: (ctx) => ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(ctx).height * 0.8,
+        ),
+        child: FutureBuilder<List<ServiceAlert>>(
+          future: api.fetchAlerts(),
+          builder: (ctx, snap) {
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            'Komunikaty przewoźników',
+                            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: p.ink),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Zamknij',
+                          icon: Icon(Icons.close_rounded, color: p.ink),
+                          onPressed: () => Navigator.of(ctx).pop(),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
                   if (snap.connectionState == ConnectionState.waiting)
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 28),
@@ -152,8 +215,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                       message: 'Wszystkie linie MPK i PKS kursują bez zgłoszonych alertów.',
                     )
                   else
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxHeight: 380),
+                    Flexible(
                       child: ListView.separated(
                         shrinkWrap: true,
                         itemCount: snap.data!.length,
@@ -189,8 +251,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 ],
               ),
             ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
@@ -202,6 +265,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           builder: (_) => DeparturesScreen(
             groupId: fav.groupId,
             title: fav.title,
+            bayId: fav.bayId,
+            subtitle: fav.subtitle,
             stopIds: fav.stopIds,
             operators: fav.operators,
           ),
@@ -222,7 +287,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final p = context.oneUi;
-    final favorites = AppScope.of(context).favorites;
+    final scope = AppScope.of(context);
+    final favorites = scope.favorites;
+    final updater = scope.updater;
 
     return OneUiScaffold(
       title: 'PKSTT Rzeszów',
@@ -247,6 +314,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         ),
       ],
       slivers: [
+        if (updater != null)
+          SliverToBoxAdapter(
+            child: _UpdateDownloadBanner(updater: updater),
+          ),
         SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           sliver: SliverList(
@@ -331,6 +402,81 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                           onRemove: () => favorites.removeByKey(items[i].key),
                         ),
                         if (i < items.length - 1)
+                          Divider(
+                            height: 1,
+                            indent: 18,
+                            endIndent: 18,
+                            color: p.divider,
+                          ),
+                      ],
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+        SliverToBoxAdapter(
+          child: OneUiSectionLabel(
+            'ULUBIONE LINIE',
+            trailing: TextButton.icon(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const RoutesListScreen()),
+              ),
+              icon: Icon(Icons.add_rounded, size: 18, color: p.accent),
+              label: Text(
+                'Dodaj',
+                style: TextStyle(fontWeight: FontWeight.w700, color: p.accent),
+              ),
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverToBoxAdapter(
+            child: ListenableBuilder(
+              listenable: favorites,
+              builder: (context, _) {
+                final favRoutes = favorites.routes;
+                if (favRoutes.isEmpty) {
+                  return OneUiCard(
+                    onTap: () => Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const RoutesListScreen()),
+                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+                    child: Row(
+                      children: [
+                        Icon(Icons.star_border_rounded, size: 22, color: p.inkSecondary),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'Brak ulubionych linii — otwórz linię i przypnij ją gwiazdką.',
+                            style: TextStyle(fontSize: 13.5, color: p.inkSecondary),
+                          ),
+                        ),
+                        Icon(Icons.chevron_right_rounded, color: p.inkSecondary),
+                      ],
+                    ),
+                  );
+                }
+
+                return OneUiCard(
+                  padding: EdgeInsets.zero,
+                  child: Column(
+                    children: [
+                      for (var i = 0; i < favRoutes.length; i++) ...[
+                        _FavoriteRouteRow(
+                          item: favRoutes[i],
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => RouteDirectionStopScreen(
+                                route: favRoutes[i].toRouteSummary(),
+                              ),
+                            ),
+                          ),
+                          onRemove: () => favorites.removeRouteById(favRoutes[i].routeId),
+                        ),
+                        if (i < favRoutes.length - 1)
                           Divider(
                             height: 1,
                             indent: 18,
@@ -486,6 +632,71 @@ class _FavoriteRow extends StatelessWidget {
   }
 }
 
+class _FavoriteRouteRow extends StatelessWidget {
+  const _FavoriteRouteRow({
+    required this.item,
+    required this.onTap,
+    required this.onRemove,
+  });
+
+  final FavoriteRoute item;
+  final VoidCallback onTap;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.oneUi;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(18, 11, 8, 11),
+        child: Row(
+          children: [
+            LineBadge(
+              shortName: item.shortName,
+              operatorId: item.operatorId,
+              compact: true,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Linia ${item.shortName}',
+                    style: TextStyle(
+                      fontSize: 15.5,
+                      fontWeight: FontWeight.w700,
+                      color: p.ink,
+                    ),
+                  ),
+                  if (item.longName.isNotEmpty) ...[
+                    const SizedBox(height: 1),
+                    Text(
+                      item.longName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            OperatorTag(operatorId: item.operatorId, routeShortName: item.shortName),
+            const SizedBox(width: 4),
+            IconButton(
+              icon: Icon(Icons.star_rounded, color: p.warnAmber, size: 22),
+              tooltip: 'Usuń linię z ulubionych',
+              onPressed: onRemove,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _BusDetailSwitchRow extends StatelessWidget {
   const _BusDetailSwitchRow({
     required this.label,
@@ -519,12 +730,18 @@ class _ThemeSettingsSheet extends StatefulWidget {
   const _ThemeSettingsSheet({
     required this.controller,
     required this.api,
+    required this.favorites,
     required this.onSchedulesSynced,
+    this.updater,
+    this.onUpdateAvailable,
   });
 
   final ThemeController controller;
   final PksttApiClient api;
+  final FavoritesStore favorites;
   final Future<void> Function() onSchedulesSynced;
+  final AppUpdater? updater;
+  final void Function(AppUpdateRelease release, AppVersionTag current)? onUpdateAvailable;
 
   @override
   State<_ThemeSettingsSheet> createState() => _ThemeSettingsSheetState();
@@ -597,7 +814,22 @@ class _ThemeSettingsSheetState extends State<_ThemeSettingsSheet> {
     if (!mounted) return;
     setState(() {
       _clearingCache = false;
-      _statusMessage = 'Wyczyszczono pamięć lokalną rozkładów i mapy.';
+      _statusMessage = 'Wyczyszczono zapisane rozkłady oraz cache mapy.';
+    });
+  }
+
+  Future<void> _clearMapCacheOnly() async {
+    if (_checkingUpdate || _clearingCache) return;
+    setState(() {
+      _clearingCache = true;
+      _statusMessage = null;
+    });
+    await MapTileCache.clearCache();
+    await _loadCacheSizes();
+    if (!mounted) return;
+    setState(() {
+      _clearingCache = false;
+      _statusMessage = 'Wyczyszczono pamięć podręczną mapy OpenStreetMap.';
     });
   }
 
@@ -608,166 +840,213 @@ class _ThemeSettingsSheetState extends State<_ThemeSettingsSheet> {
       listenable: controller,
       builder: (ctx, _) {
         final p = ctx.oneUi;
+        final maxSheetHeight = MediaQuery.sizeOf(ctx).height * 0.84;
         final selectedAccent = kOneUiAccentPresets.firstWhere(
           (preset) => preset.color.toARGB32() == controller.customAccent.toARGB32(),
           orElse: () => kOneUiAccentPresets.first,
         );
 
-        return SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxSheetHeight),
+          child: SafeArea(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  'Ustawienia',
-                  style: TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: p.ink,
-                  ),
-                ),
-                const SizedBox(height: 14),
-                OneUiSegmentedPills<ThemeMode>(
-                  selected: controller.themeMode,
-                  onSelected: controller.setThemeMode,
-                  options: const [
-                    (ThemeMode.system, 'System', null),
-                    (ThemeMode.light, 'Jasny', null),
-                    (ThemeMode.dark, 'AMOLED', null),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                OneUiCard(
-                  backgroundColor: p.cardAlt,
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-                  radius: 20,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 12, 6),
+                  child: Row(
                     children: [
-                      SwitchListTile.adaptive(
-                        value: controller.useDynamicColor,
-                        onChanged: controller.setUseDynamicColor,
-                        contentPadding: EdgeInsets.zero,
-                        activeTrackColor: p.accent,
-                        title: Text(
-                          'Kolorystyka dynamiczna',
-                          style: TextStyle(fontWeight: FontWeight.w600, color: p.ink),
-                        ),
-                        subtitle: Text(
-                          'Dopasuj akcent do tapety Androida 13+',
-                          style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
-                        ),
-                      ),
-                      if (!controller.useDynamicColor) ...[
-                        Divider(height: 12, color: p.divider),
-                        Row(
-                          children: [
-                            Text(
-                              'Kolor wiodący',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: p.ink,
-                              ),
-                            ),
-                            const Spacer(),
-                            Text(
-                              selectedAccent.name,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: p.accent,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
-                        Wrap(
-                          spacing: 10,
-                          runSpacing: 10,
-                          children: [
-                            for (final preset in kOneUiAccentPresets)
-                              _AccentColorSwatch(
-                                color: preset.color,
-                                label: preset.name,
-                                selected: preset.color.toARGB32() ==
-                                    controller.customAccent.toARGB32(),
-                                onTap: () => controller.setCustomAccent(preset.color),
-                              ),
-                          ],
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                OneUiCard(
-                  backgroundColor: p.cardAlt,
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
-                  radius: 20,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SwitchListTile.adaptive(
-                        value: controller.showAdvancedBusInfo,
-                        onChanged: controller.setShowAdvancedBusInfo,
-                        contentPadding: EdgeInsets.zero,
-                        activeTrackColor: p.accent,
-                        title: Text(
-                          'Pokaż zaawansowane informacje o autobusie',
-                          style: TextStyle(fontWeight: FontWeight.w600, color: p.ink),
-                        ),
-                        subtitle: Text(
-                          'Domyślnie ukryte dla czystego widoku trasy',
-                          style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
-                        ),
-                      ),
-                      if (controller.showAdvancedBusInfo) ...[
-                        Divider(height: 10, color: p.divider),
-                        _BusDetailSwitchRow(
-                          label: 'Numer pojazdu',
-                          value: controller.showBusNumber,
-                          onChanged: controller.setShowBusNumber,
-                        ),
-                        _BusDetailSwitchRow(
-                          label: 'Rejestracja',
-                          value: controller.showBusPlate,
-                          onChanged: controller.setShowBusPlate,
-                        ),
-                        _BusDetailSwitchRow(
-                          label: 'Brygada',
-                          value: controller.showBusBrigade,
-                          onChanged: controller.setShowBusBrigade,
-                        ),
-                        _BusDetailSwitchRow(
-                          label: 'Niskopodłogowy',
-                          value: controller.showBusLowFloor,
-                          onChanged: controller.setShowBusLowFloor,
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4, bottom: 2),
-                          child: Text(
-                            'Model pojazdu nie jest udostępniany w danych ZTM / PKS.',
-                            style: TextStyle(fontSize: 11.5, color: p.inkSecondary),
+                      Expanded(
+                        child: Text(
+                          'Ustawienia',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w700,
+                            color: p.ink,
                           ),
                         ),
-                      ],
+                      ),
+                      IconButton(
+                        tooltip: 'Zamknij ustawienia',
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        icon: Icon(Icons.close_rounded, color: p.ink),
+                      ),
                     ],
                   ),
                 ),
-                const SizedBox(height: 12),
-                _OfflineSettingsCard(
-                  api: widget.api,
-                  scheduleBytes: _scheduleBytes,
-                  tileBytes: _tileBytes,
-                  loadingSizes: _loadingSizes,
-                  checkingUpdate: _checkingUpdate,
-                  clearingCache: _clearingCache,
-                  statusMessage: _statusMessage,
-                  onCheckUpdate: _checkScheduleUpdate,
-                  onClearCache: _clearAllCaches,
+                Flexible(
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        OneUiSegmentedPills<ThemeMode>(
+                          selected: controller.themeMode,
+                          onSelected: controller.setThemeMode,
+                          options: const [
+                            (ThemeMode.system, 'System', null),
+                            (ThemeMode.light, 'Jasny', null),
+                            (ThemeMode.dark, 'AMOLED', null),
+                          ],
+                        ),
+                        const SizedBox(height: 14),
+                        OneUiCard(
+                          backgroundColor: p.cardAlt,
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                          radius: 20,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SwitchListTile.adaptive(
+                                value: controller.useDynamicColor,
+                                onChanged: controller.setUseDynamicColor,
+                                contentPadding: EdgeInsets.zero,
+                                activeTrackColor: p.accent,
+                                title: Text(
+                                  'Kolorystyka dynamiczna',
+                                  style: TextStyle(fontWeight: FontWeight.w600, color: p.ink),
+                                ),
+                                subtitle: Text(
+                                  'Dopasuj akcent do tapety Androida 13+',
+                                  style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
+                                ),
+                              ),
+                              if (!controller.useDynamicColor) ...[
+                                Divider(height: 12, color: p.divider),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: Text(
+                                        'Kolor wiodący',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.ink,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Flexible(
+                                      child: Text(
+                                        selectedAccent.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.end,
+                                        style: TextStyle(
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.accent,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 10,
+                                  children: [
+                                    for (final preset in kOneUiAccentPresets)
+                                      _AccentColorSwatch(
+                                        color: preset.color,
+                                        label: preset.name,
+                                        selected: preset.color.toARGB32() ==
+                                            controller.customAccent.toARGB32(),
+                                        onTap: () => controller.setCustomAccent(preset.color),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        OneUiCard(
+                          backgroundColor: p.cardAlt,
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
+                          radius: 20,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              SwitchListTile.adaptive(
+                                value: controller.showAdvancedBusInfo,
+                                onChanged: controller.setShowAdvancedBusInfo,
+                                contentPadding: EdgeInsets.zero,
+                                activeTrackColor: p.accent,
+                                title: Text(
+                                  'Pokaż zaawansowane informacje o autobusie',
+                                  style: TextStyle(fontWeight: FontWeight.w600, color: p.ink),
+                                ),
+                                subtitle: Text(
+                                  'Domyślnie ukryte dla czystego widoku trasy',
+                                  style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
+                                ),
+                              ),
+                              if (controller.showAdvancedBusInfo) ...[
+                                Divider(height: 10, color: p.divider),
+                                _BusDetailSwitchRow(
+                                  label: 'Numer pojazdu',
+                                  value: controller.showBusNumber,
+                                  onChanged: controller.setShowBusNumber,
+                                ),
+                                _BusDetailSwitchRow(
+                                  label: 'Rejestracja',
+                                  value: controller.showBusPlate,
+                                  onChanged: controller.setShowBusPlate,
+                                ),
+                                _BusDetailSwitchRow(
+                                  label: 'Brygada',
+                                  value: controller.showBusBrigade,
+                                  onChanged: controller.setShowBusBrigade,
+                                ),
+                                _BusDetailSwitchRow(
+                                  label: 'Niskopodłogowy',
+                                  value: controller.showBusLowFloor,
+                                  onChanged: controller.setShowBusLowFloor,
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 4, bottom: 2),
+                                  child: Text(
+                                    'Model pojazdu nie jest udostępniany w danych ZTM / PKS.',
+                                    style: TextStyle(fontSize: 11.5, color: p.inkSecondary),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        _OfflineSettingsCard(
+                          api: widget.api,
+                          scheduleBytes: _scheduleBytes,
+                          tileBytes: _tileBytes,
+                          loadingSizes: _loadingSizes,
+                          checkingUpdate: _checkingUpdate,
+                          clearingCache: _clearingCache,
+                          statusMessage: _statusMessage,
+                          onCheckUpdate: _checkScheduleUpdate,
+                          onClearMapCache: _clearMapCacheOnly,
+                          onClearAll: _clearAllCaches,
+                        ),
+                        const SizedBox(height: 12),
+                        _FavoritesBackupCard(favorites: widget.favorites),
+                        if (widget.updater != null) ...[
+                          const SizedBox(height: 12),
+                          _AppUpdatesSettingsCard(
+                            updater: widget.updater!,
+                            onUpdateAvailable: (release, current) {
+                              Navigator.of(ctx).pop();
+                              widget.onUpdateAvailable?.call(release, current);
+                            },
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -840,7 +1119,8 @@ class _OfflineSettingsCard extends StatelessWidget {
     required this.clearingCache,
     required this.statusMessage,
     required this.onCheckUpdate,
-    required this.onClearCache,
+    required this.onClearMapCache,
+    required this.onClearAll,
   });
 
   final PksttApiClient api;
@@ -851,7 +1131,8 @@ class _OfflineSettingsCard extends StatelessWidget {
   final bool clearingCache;
   final String? statusMessage;
   final VoidCallback onCheckUpdate;
-  final VoidCallback onClearCache;
+  final VoidCallback onClearMapCache;
+  final VoidCallback onClearAll;
 
   @override
   Widget build(BuildContext context) {
@@ -868,7 +1149,7 @@ class _OfflineSettingsCard extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  'Aktualizacje i pamięć offline',
+                  'Rozkład offline i cache mapy',
                   style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15, color: p.ink),
                 ),
               ),
@@ -896,6 +1177,29 @@ class _OfflineSettingsCard extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
+          ValueListenableBuilder<OfflineScheduleStatus>(
+            valueListenable: api.offlineScheduleStatus,
+            builder: (context, bundle, _) {
+              final text = bundle.downloading
+                  ? 'Pobieranie pełnego rozkładu jazdy offline…'
+                  : bundle.ready
+                      ? 'Pełny rozkład offline: ${bundle.stopGroupsCount} przystanków · ${bundle.routesCount} linii'
+                      : bundle.unsupportedByBackend
+                          ? 'Podstawowa pamięć podręczna rozkładów (zaktualizuj backend dla pełnego offline)'
+                          : 'Baza offline zostanie pobrana po połączeniu z serwerem.';
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  text,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: bundle.ready ? p.liveGreen : p.inkSecondary,
+                  ),
+                ),
+              );
+            },
+          ),
           ValueListenableBuilder<List<StaticFeedStatus>>(
             valueListenable: api.staticFeeds,
             builder: (context, feeds, _) {
@@ -924,7 +1228,7 @@ class _OfflineSettingsCard extends StatelessWidget {
           Text(
             loadingSizes
                 ? 'Obliczanie rozmiaru pamięci…'
-                : 'Rozkłady: ${_formatCacheBytes(scheduleBytes)} · Kafelki mapy: ${_formatCacheBytes(tileBytes)}',
+                : 'Rozkład offline: ${_formatCacheBytes(scheduleBytes)} · Cache mapy: ${_formatCacheBytes(tileBytes)}',
             style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: p.ink),
           ),
           if (statusMessage != null) ...[
@@ -958,11 +1262,30 @@ class _OfflineSettingsCard extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 6),
           SizedBox(
             width: double.infinity,
             child: TextButton.icon(
-              onPressed: checkingUpdate || clearingCache ? null : onClearCache,
+              onPressed: checkingUpdate || clearingCache ? null : onClearMapCache,
+              icon: Icon(Icons.map_outlined, size: 17, color: p.inkSecondary),
+              label: Text(
+                'Wyczyść cache mapy',
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13,
+                  color: p.inkSecondary,
+                ),
+              ),
+              style: TextButton.styleFrom(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                padding: const EdgeInsets.symmetric(vertical: 6),
+              ),
+            ),
+          ),
+          SizedBox(
+            width: double.infinity,
+            child: TextButton.icon(
+              onPressed: checkingUpdate || clearingCache ? null : onClearAll,
               icon: clearingCache
                   ? SizedBox(
                       width: 16,
@@ -971,7 +1294,7 @@ class _OfflineSettingsCard extends StatelessWidget {
                     )
                   : Icon(Icons.delete_outline_rounded, size: 18, color: p.dangerRed),
               label: Text(
-                'Wyczyść pamięć mapy i rozkładów',
+                'Wyczyść mapę i bazę rozkładów',
                 style: TextStyle(
                   fontWeight: FontWeight.w600,
                   fontSize: 13,
@@ -980,7 +1303,7 @@ class _OfflineSettingsCard extends StatelessWidget {
               ),
               style: TextButton.styleFrom(
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                padding: const EdgeInsets.symmetric(vertical: 8),
+                padding: const EdgeInsets.symmetric(vertical: 6),
               ),
             ),
           ),
@@ -1009,4 +1332,569 @@ String _formatCacheBytes(int bytes) {
   if (kb < 1024) return '${kb.toStringAsFixed(1)} KB';
   final mb = kb / 1024.0;
   return '${mb.toStringAsFixed(1)} MB';
+}
+
+class _UpdateDownloadBanner extends StatelessWidget {
+  const _UpdateDownloadBanner({required this.updater});
+
+  final AppUpdater updater;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.oneUi;
+    return ValueListenableBuilder<AppUpdateDownloadState>(
+      valueListenable: updater.downloadState,
+      builder: (context, st, _) {
+        if (st.phase == UpdateDownloadPhase.idle ||
+            st.phase == UpdateDownloadPhase.launchedInstaller) {
+          return const SizedBox.shrink();
+        }
+        final isError = st.phase == UpdateDownloadPhase.error;
+        final needsPerm = st.phase == UpdateDownloadPhase.needsPermission;
+        final bg = isError
+            ? p.dangerSoft
+            : (needsPerm ? p.warnAmber.withValues(alpha: 0.16) : p.accentSoft);
+        final fg = isError ? p.dangerRed : (needsPerm ? p.warnAmber : p.accent);
+        final pct = (st.progress * 100).round();
+
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+          child: OneUiCard(
+            backgroundColor: bg,
+            borderColor: fg.withValues(alpha: 0.35),
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+            radius: 20,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      isError
+                          ? Icons.error_outline_rounded
+                          : (needsPerm ? Icons.security_update_warning_rounded : Icons.downloading_rounded),
+                      size: 18,
+                      color: fg,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        isError
+                            ? (st.errorMessage ?? 'Błąd aktualizacji')
+                            : needsPerm
+                                ? 'Zezwól na instalację z tego źródła w ustawieniach, a następnie zainstaluj aktualizację.'
+                                : st.totalBytes > 0
+                                    ? 'Pobieranie aktualizacji… $pct% (${_formatCacheBytes(st.receivedBytes)} / ${_formatCacheBytes(st.totalBytes)})'
+                                    : 'Pobieranie aktualizacji w tle…',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: p.ink),
+                      ),
+                    ),
+                    if (needsPerm)
+                      TextButton(
+                        onPressed: updater.retryInstallDownloadedApk,
+                        child: Text(
+                          'Zainstaluj',
+                          style: TextStyle(fontWeight: FontWeight.w800, color: p.accent),
+                        ),
+                      ),
+                  ],
+                ),
+                if (st.phase == UpdateDownloadPhase.downloading) ...[
+                  const SizedBox(height: 8),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: LinearProgressIndicator(
+                      value: st.totalBytes > 0 ? st.progress : null,
+                      minHeight: 5,
+                      color: p.accent,
+                      backgroundColor: p.card,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _AppUpdateDialog extends StatelessWidget {
+  const _AppUpdateDialog({
+    required this.release,
+    required this.currentVersion,
+    required this.updater,
+  });
+
+  final AppUpdateRelease release;
+  final AppVersionTag currentVersion;
+  final AppUpdater updater;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.oneUi;
+    final hasApk = release.apkDownloadUrl != null && release.apkDownloadUrl!.isNotEmpty;
+
+    return Dialog(
+      backgroundColor: p.card,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxWidth: 400,
+          maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: p.accentSoft,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      'NOWA WERSJA',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        color: p.accent,
+                      ),
+                    ),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    tooltip: 'Zamknij',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(Icons.close_rounded, color: p.inkSecondary),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Aktualizacja ${release.displayVersion}',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: p.ink),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                'Zainstalowana wersja: ${currentVersion.displayVersion} · Twoje ulubione przystanki i linie zostaną zachowane.',
+                style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
+              ),
+              if (release.notes.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Flexible(
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: p.cardAlt,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: p.divider),
+                    ),
+                    child: SingleChildScrollView(
+                      child: Text(
+                        release.notes,
+                        style: TextStyle(fontSize: 13, color: p.ink, height: 1.35),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              if (updater.isIos) ...[
+                Text(
+                  'Na iPhone aktualizację zainstalujesz przez SideStore lub AltStore:',
+                  style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
+                ),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: () async {
+                      final nav = Navigator.of(context);
+                      final launched = await updater.openSideStoreSource();
+                      if (!launched) {
+                        await updater.openUrl(release.htmlUrl);
+                      }
+                      nav.pop();
+                    },
+                    icon: const Icon(Icons.system_update_rounded, size: 18),
+                    label: const Text(
+                      'Aktualizuj w SideStore',
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: p.accent,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () async {
+                          final nav = Navigator.of(context);
+                          final launched = await updater.openAltStoreSource();
+                          if (!launched) {
+                            await updater.openUrl(release.htmlUrl);
+                          }
+                          nav.pop();
+                        },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: p.accent,
+                          side: BorderSide(color: p.accent.withValues(alpha: 0.35)),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        ),
+                        child: const Text('AltStore', style: TextStyle(fontWeight: FontWeight.w700)),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () async {
+                          final nav = Navigator.of(context);
+                          await updater.openUrl(release.ipaDownloadUrl ?? release.htmlUrl);
+                          nav.pop();
+                        },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: p.ink,
+                          side: BorderSide(color: p.divider),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        ),
+                        child: const Text('Pobierz IPA', style: TextStyle(fontWeight: FontWeight.w600)),
+                      ),
+                    ),
+                  ],
+                ),
+              ] else ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      if (hasApk && updater.isAndroid) {
+                        unawaited(updater.downloadAndInstallApk(release));
+                      } else {
+                        unawaited(updater.openUrl(release.apkDownloadUrl ?? release.htmlUrl));
+                      }
+                    },
+                    icon: const Icon(Icons.download_rounded, size: 19),
+                    label: Text(
+                      hasApk ? 'Pobierz i zainstaluj' : 'Otwórz stronę wydania',
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: p.accent,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextButton(
+                      onPressed: () async {
+                        final nav = Navigator.of(context);
+                        await updater.skipVersion(release.displayVersion);
+                        nav.pop();
+                      },
+                      child: Text(
+                        'Pomiń tę wersję',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: p.inkSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: TextButton(
+                      onPressed: () async {
+                        final nav = Navigator.of(context);
+                        await updater.remindLater();
+                        nav.pop();
+                      },
+                      child: Text(
+                        'Przypomnij później',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: p.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _FavoritesBackupCard extends StatelessWidget {
+  const _FavoritesBackupCard({required this.favorites});
+
+  final FavoritesStore favorites;
+
+  Future<void> _export(BuildContext context) async {
+    final json = favorites.exportBackupJson();
+    await Clipboard.setData(ClipboardData(text: json));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Skopiowano kopię ulubionych przystanków i linii do schowka'),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  Future<void> _import(BuildContext context) async {
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    final raw = clip?.text?.trim() ?? '';
+    if (raw.isEmpty) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Schowek jest pusty — najpierw skopiuj zapisaną kopię JSON.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+    try {
+      final res = await favorites.importBackupJson(raw);
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Przywrócono: ${res.addedStops} przystanków i ${res.addedRoutes} linii.',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Schowek nie zawiera poprawnej kopii zapasowej PKSTT.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.oneUi;
+    return OneUiCard(
+      backgroundColor: p.cardAlt,
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      radius: 20,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Kopia ulubionych',
+            style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15, color: p.ink),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Ulubione zostają po aktualizacji tym samym podpisem aplikacji. Dodatkowo możesz je wyeksportować przed reinstalacją.',
+            style: TextStyle(fontSize: 12.5, color: p.inkSecondary),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () => _export(context),
+                  icon: const Icon(Icons.copy_rounded, size: 16),
+                  label: const Text('Kopiuj JSON', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: p.accent,
+                    side: BorderSide(color: p.accent.withValues(alpha: 0.35)),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: () => _import(context),
+                  icon: const Icon(Icons.paste_rounded, size: 16),
+                  label: const Text('Przywróć', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: p.ink,
+                    side: BorderSide(color: p.divider),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AppUpdatesSettingsCard extends StatefulWidget {
+  const _AppUpdatesSettingsCard({
+    required this.updater,
+    required this.onUpdateAvailable,
+  });
+
+  final AppUpdater updater;
+  final void Function(AppUpdateRelease release, AppVersionTag current) onUpdateAvailable;
+
+  @override
+  State<_AppUpdatesSettingsCard> createState() => _AppUpdatesSettingsCardState();
+}
+
+class _AppUpdatesSettingsCardState extends State<_AppUpdatesSettingsCard> {
+  String _versionLabel = '…';
+  bool _checking = false;
+  String? _statusMsg;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.updater.getCurrentVersion().then((v) {
+      if (mounted) setState(() => _versionLabel = v.displayVersion);
+    });
+  }
+
+  Future<void> _checkNow() async {
+    if (_checking) return;
+    setState(() {
+      _checking = true;
+      _statusMsg = null;
+    });
+    final res = await widget.updater.checkForUpdate(manual: true);
+    if (!mounted) return;
+    if (res.status == AppUpdateCheckStatus.updateAvailable && res.release != null) {
+      setState(() => _checking = false);
+      widget.onUpdateAvailable(res.release!, res.currentVersion);
+      return;
+    }
+    setState(() {
+      _checking = false;
+      _statusMsg = res.message ?? 'Masz aktualną wersję aplikacji.';
+    });
+  }
+
+  Future<void> _copyAltSourceUrl() async {
+    await Clipboard.setData(const ClipboardData(text: AppUpdater.kAltStoreSourceUrl));
+    if (!mounted) return;
+    setState(() {
+      _statusMsg = 'Skopiowano URL źródła SideStore / AltStore do schowka.';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.oneUi;
+    return OneUiCard(
+      backgroundColor: p.cardAlt,
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      radius: 20,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Aktualizacje aplikacji',
+                  style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15, color: p.ink),
+                ),
+              ),
+              Text(
+                'v$_versionLabel',
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: p.inkSecondary),
+              ),
+            ],
+          ),
+          if (_statusMsg != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              _statusMsg!,
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: p.accent),
+            ),
+          ],
+          const SizedBox(height: 10),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: _checking ? null : _checkNow,
+              icon: _checking
+                  ? SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: p.accent),
+                    )
+                  : const Icon(Icons.system_update_outlined, size: 18),
+              label: const Text(
+                'Sprawdź aktualizację aplikacji',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+              ),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: p.accent,
+                side: BorderSide(color: p.accent.withValues(alpha: 0.35)),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                padding: const EdgeInsets.symmetric(vertical: 10),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Expanded(
+                child: TextButton.icon(
+                  onPressed: () async {
+                    final opened = await widget.updater.openSideStoreSource();
+                    if (!opened && mounted) {
+                      await _copyAltSourceUrl();
+                    }
+                  },
+                  icon: Icon(Icons.ios_share_rounded, size: 16, color: p.inkSecondary),
+                  label: Text(
+                    'Źródło SideStore / AltStore',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: p.inkSecondary,
+                    ),
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Kopiuj adres source.json',
+                onPressed: _copyAltSourceUrl,
+                icon: Icon(Icons.copy_rounded, size: 17, color: p.inkSecondary),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 }

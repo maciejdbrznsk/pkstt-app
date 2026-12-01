@@ -10,8 +10,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pkstt/app_scope.dart';
 import 'package:pkstt/main.dart';
 import 'package:pkstt/models/transit_models.dart';
+import 'package:pkstt/screens/departures_screen.dart';
+import 'package:pkstt/screens/home_screen.dart';
 import 'package:pkstt/screens/trip_tracker_screen.dart';
 import 'package:pkstt/services/api_client.dart';
+import 'package:pkstt/services/app_updater.dart';
 import 'package:pkstt/services/favorites_store.dart';
 import 'package:pkstt/services/offline_cache.dart';
 import 'package:pkstt/theme/one_ui_theme.dart';
@@ -316,7 +319,7 @@ void main() {
   });
 
   testWidgets(
-      'TripTrackerScreen hides map initially, expands to ~54% height zoomed on bus, and opens TripFullScreenMapScreen',
+      'TripTrackerScreen hides map initially, expands to ~36% height zoomed on bus, and opens TripFullScreenMapScreen',
       (tester) async {
     tester.view.physicalSize = const Size(1080, 2400);
     tester.view.devicePixelRatio = 3.0;
@@ -434,7 +437,7 @@ void main() {
     final mapFinder = find.byType(FlutterMap);
     expect(mapFinder, findsOneWidget);
     final mapSize = tester.getSize(mapFinder);
-    expect(mapSize.height, inInclusiveRange(400.0, 480.0));
+    expect(mapSize.height, inInclusiveRange(240.0, 320.0));
 
     final mapWidget = tester.widget<FlutterMap>(mapFinder);
     expect(mapWidget.options.initialCenter.latitude, closeTo(50.0412, 0.0001));
@@ -748,5 +751,680 @@ void main() {
     final syncBack = await apiOffline.syncStaticVersion(force: true);
     expect(syncBack.online, isTrue);
     expect(apiOffline.isOffline.value, isFalse);
+  });
+
+  test('FavoritesStore prevents duplicate bay favorites and persists favorite routes', () async {
+    SharedPreferences.setMockInitialValues({
+      // Simulate pre-existing duplicate entry where second has empty subtitle
+      'pkstt_favorite_stops_v1': jsonEncode([
+        {
+          'key': 'bay:marszalkowska:01',
+          'group_id': 'marszalkowska',
+          'title': 'Marszałkowska 01',
+          'subtitle': '18 → Łukasiewicza',
+          'operators': ['ztm'],
+          'bay_id': '01',
+          'stop_ids': ['ztm:65'],
+        },
+        {
+          'key': 'group:marszalkowska',
+          'group_id': 'marszalkowska',
+          'title': 'Marszałkowska 01',
+          'subtitle': '',
+          'operators': ['ztm'],
+          'bay_id': null,
+          'stop_ids': ['ztm:65'],
+        },
+      ]),
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final store = FavoritesStore(prefs);
+
+    // Pre-existing duplicates collapsed to 1 keeping the directional subtitle
+    expect(store.items.length, 1);
+    expect(store.items.single.subtitle, '18 → Łukasiewicza');
+
+    // Toggling the same stop_ids with a different caller key removes instead of duplicating
+    await store.toggle(
+      const FavoriteStop(
+        key: 'bay:marszalkowska:ztm:65',
+        groupId: 'marszalkowska',
+        title: 'Marszałkowska 01',
+        subtitle: '',
+        operators: ['ztm'],
+        stopIds: ['ztm:65'],
+      ),
+    );
+    expect(store.items, isEmpty);
+
+    // Favorite routes toggle + persistence
+    const route = RouteSummary(
+      id: 'ztm:18',
+      operatorId: 'ztm',
+      shortName: '18',
+      longName: 'Obr. Poczty - Łukasiewicza',
+      routeType: 3,
+      color: 'D32A00',
+      textColor: 'FFFFFF',
+    );
+    await store.toggleRoute(route);
+    expect(store.isRouteFavorite('ztm:18'), isTrue);
+
+    final reloaded = FavoritesStore(prefs);
+    expect(reloaded.routes.single.shortName, '18');
+  });
+
+  testWidgets('DeparturesScreen recognizes an already favorited bay opened via stopIds',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final favorites = FavoritesStore(prefs);
+
+    // First favorited from StopBaysScreen with bayId + subtitle
+    await favorites.toggle(
+      FavoriteStop(
+        key: FavoritesStore.bayKey('marszalkowska', '01'),
+        groupId: 'marszalkowska',
+        title: 'Marszałkowska 01',
+        subtitle: '18 → Łukasiewicza',
+        operators: const ['ztm'],
+        bayId: '01',
+        stopIds: const ['ztm:65'],
+      ),
+    );
+    expect(favorites.items.length, 1);
+
+    final mockHttp = MockClient((req) async {
+      return http.Response(
+        jsonEncode({'departures': []}),
+        200,
+        headers: const {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+
+    await tester.pumpWidget(
+      AppScope(
+        api: PksttApiClient(httpClient: mockHttp),
+        favorites: favorites,
+        themeController: ThemeController(prefs),
+        child: MaterialApp(
+          theme: buildOneUiTheme(brightness: Brightness.light, useDynamicColor: false),
+          home: const DeparturesScreen(
+            groupId: 'marszalkowska',
+            title: 'Marszałkowska 01',
+            stopIds: ['ztm:65'],
+            operators: ['ztm'],
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // AppBar star must already be filled (Icons.star_rounded)
+    expect(find.byIcon(Icons.star_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.star_border_rounded), findsNothing);
+
+    // Tapping star removes the existing favorite instead of creating a duplicate
+    await tester.tap(find.byIcon(Icons.star_rounded));
+    await tester.pump();
+    expect(favorites.items, isEmpty);
+  });
+
+  test('OfflineScheduleDb downloads once per version and serves all views offline', () async {
+    final bundleRequests = <String>[];
+    var offlineMode = false;
+
+    final nowLocal = DateTime.now();
+    String ymd(DateTime d) =>
+        '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+    final todayStr = ymd(nowLocal);
+    final tomorrowStr = ymd(nowLocal.add(const Duration(days: 1)));
+    final depSec = (nowLocal.hour * 3600) + ((nowLocal.minute + 15) * 60);
+
+    final bundlePayload = {
+      'v': 'ztm=ver1',
+      'tz': 'Europe/Warsaw',
+      'feeds': ['ztm', 'pks'],
+      'stop_groups': [
+        ['marszalkowska', 'Marszałkowska', 50.0412, 21.9991, 1],
+      ],
+      'stops': [
+        [0, '65', 0, 'Marszałkowska 01', '65', '01', 0, 50.0412, 21.9991],
+        [0, '66', 0, 'Marszałkowska 02', '66', '02', 0, 50.0415, 21.9995],
+      ],
+      'routes': [
+        [0, '18', '18', 'Marszałkowska - Łukasiewicza', 3, 'D32A00', 'FFFFFF'],
+      ],
+      'services': [
+        [0, 'PS'],
+      ],
+      'calendar_dates': {
+        todayStr: [0],
+        tomorrowStr: [0],
+      },
+      'trips': [
+        [
+          0,
+          't100',
+          0,
+          0,
+          'Łukasiewicza',
+          0,
+          '18/1',
+          1,
+          '',
+          [0, 1, depSec, depSec, 0, 1, 2, depSec + 180, depSec + 180, 0],
+        ],
+      ],
+    };
+    final bundleGz = gzip.encode(utf8.encode(jsonEncode(bundlePayload)));
+
+    final bundleStore = InMemoryOfflineBundleStore();
+    http.Client buildClient() => MockClient((req) async {
+          bundleRequests.add(req.url.path);
+          if (offlineMode) {
+            throw const SocketException('Brak sieci');
+          }
+          if (req.url.path == '/v1/meta') {
+            return http.Response(
+              jsonEncode({
+                'timezone': 'Europe/Warsaw',
+                'static_version': 'ztm=ver1',
+                'static_feeds': [
+                  {'feed': 'ztm', 'feed_version': 'ver1', 'last_error': ''},
+                ],
+                'realtime_feeds': [],
+              }),
+              200,
+              headers: const {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          if (req.url.path == '/v1/offline-bundle') {
+            return http.Response.bytes(bundleGz, 200);
+          }
+          return http.Response('{}', 404);
+        });
+
+    // Session 1: checks /v1/meta, detects missing offline bundle, downloads once
+    final api1 = PksttApiClient(httpClient: buildClient(), bundleStore: bundleStore);
+    final sync1 = await api1.syncStaticVersion(force: true);
+    expect(sync1.online, isTrue);
+    expect(sync1.bundleDownloaded, isTrue);
+    expect(api1.offlineScheduleStatus.value.ready, isTrue);
+    expect(bundleRequests, contains('/v1/offline-bundle'));
+
+    // Session 2: checks /v1/meta with SAME version -> skips /v1/offline-bundle!
+    bundleRequests.clear();
+    final api2 = PksttApiClient(httpClient: buildClient(), bundleStore: bundleStore);
+    final sync2 = await api2.syncStaticVersion(force: true);
+    expect(sync2.online, isTrue);
+    expect(sync2.bundleDownloaded, isFalse);
+    expect(bundleRequests, ['/v1/meta']);
+
+    // Session 3: Complete offline mode -> all stops, bays, departures, timetable, trip work!
+    offlineMode = true;
+    final detail = await api2.fetchStopGroupDetail('marszalkowska');
+    expect(detail.bays.length, 2);
+    expect(detail.bays.first.bayId, '01');
+
+    final deps = await api2.fetchStopGroupDepartures('marszalkowska', stopIds: ['ztm:65']);
+    expect(deps.length, 1);
+    expect(deps.single.routeShortName, '18');
+    expect(deps.single.isRealtime, isFalse);
+    expect(api2.lastDeparturesFromCache, isTrue);
+
+    final tt = await api2.fetchRouteTimetable('ztm:18', directionId: 0, stopId: 'ztm:65');
+    expect(tt.dayTypes.length, 1);
+    expect(tt.dayTypes.single.hours.single.departures.single.tripId, 'ztm:t100');
+
+    final trip = await api2.fetchTrip('ztm:t100');
+    expect(trip.stops.length, 2);
+    expect(api2.lastTripFromCache, isTrue);
+
+    // Wake-up recovery from screen lock transitions offline -> online cleanly
+    offlineMode = false;
+    api2.onAppResumed();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(api2.isOffline.value, isFalse);
+  });
+
+  test('ThemeController persists map selected lines and operator filter', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final controller = ThemeController(prefs);
+
+    await controller.setMapOperatorFilter('ztm');
+    await controller.setMapSelectedLines({'ztm:18', 'pks:202'});
+
+    final reloaded = ThemeController(prefs);
+    expect(reloaded.mapOperatorFilter, 'ztm');
+    expect(reloaded.mapSelectedLines, {'ztm:18', 'pks:202'});
+  });
+
+  testWidgets('HomeScreen settings bottom sheet fits small iPhone viewport and closes via X button',
+      (tester) async {
+    // iPhone SE / mini logical dimensions: 375 x 667
+    tester.view.physicalSize = const Size(750, 1334);
+    tester.view.devicePixelRatio = 2.0;
+    addTearDown(tester.view.reset);
+
+    SharedPreferences.setMockInitialValues({'pkstt_dynamic_color': false});
+    final prefs = await SharedPreferences.getInstance();
+    final mockHttp = MockClient((req) async {
+      if (req.url.path == '/v1/meta') {
+        return http.Response(
+          jsonEncode({'timezone': 'Europe/Warsaw', 'static_feeds': [], 'realtime_feeds': []}),
+          200,
+        );
+      }
+      if (req.url.path == '/v1/alerts') {
+        return http.Response(jsonEncode({'alerts': []}), 200);
+      }
+      return http.Response('{}', 404);
+    });
+
+    await tester.pumpWidget(
+      AppScope(
+        api: PksttApiClient(httpClient: mockHttp),
+        favorites: FavoritesStore(prefs),
+        themeController: ThemeController(prefs),
+        child: MaterialApp(
+          theme: buildOneUiTheme(brightness: Brightness.light, useDynamicColor: false),
+          home: const HomeScreen(),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    await tester.tap(find.byIcon(Icons.settings_outlined));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Ustawienia'), findsOneWidget);
+    final closeBtn = find.byTooltip('Zamknij ustawienia');
+    expect(closeBtn, findsOneWidget);
+    final closeRect = tester.getRect(closeBtn);
+    expect(closeRect.top, greaterThanOrEqualTo(0.0));
+    expect(closeRect.bottom, lessThanOrEqualTo(667.0));
+
+    await tester.tap(closeBtn);
+    await tester.pumpAndSettle();
+    expect(find.text('Ustawienia'), findsNothing);
+  });
+
+  testWidgets(
+      'TripTrackerScreen opens stop DeparturesScreen when tapping a stop on route, and -5 min lookback works',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final requestedAts = <DateTime>[];
+    final nowUtc = DateTime.now().toUtc();
+    final recentDep = nowUtc.subtract(const Duration(minutes: 3)).toIso8601String();
+
+    final mockHttp = MockClient((req) async {
+      if (req.url.path == '/v1/trips/ztm:225838') {
+        return http.Response(
+          jsonEncode({
+            'trip': {
+              'id': 'ztm:225838',
+              'operator': 'ztm',
+              'route_id': 'ztm:18',
+              'route_short_name': '18',
+              'headsign': 'Łukasiewicza',
+              'direction_id': 0,
+              'brigade': '1',
+              'wheelchair_accessible': true,
+              'shape_id': '',
+              'service_date': '2026-12-01',
+              'has_live_location': false,
+            },
+            'vehicle': null,
+            'stops': [
+              {
+                'stop_sequence': 1,
+                'stop_id': 'ztm:65',
+                'group_id': 'marszalkowska',
+                'stop_name': 'Marszałkowska 01',
+                'platform_code': '01',
+                'is_on_demand': false,
+                'lat': 50.0412,
+                'lon': 22.001,
+                'pickup_type': 0,
+                'drop_off_type': 0,
+                'scheduled_arrival': '19:30:00',
+                'scheduled_departure': '19:30:00',
+                'scheduled_arrival_time': nowUtc.toIso8601String(),
+                'scheduled_departure_time': nowUtc.toIso8601String(),
+                'estimated_arrival': nowUtc.toIso8601String(),
+                'estimated_departure': nowUtc.toIso8601String(),
+                'is_realtime': false,
+                'skipped': false,
+              },
+            ],
+            'shape': [],
+          }),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      if (req.url.path == '/v1/stop-groups/marszalkowska/departures') {
+        final atStr = req.url.queryParameters['at'];
+        if (atStr != null) {
+          requestedAts.add(DateTime.parse(atStr));
+        }
+        return http.Response(
+          jsonEncode({
+            'departures': requestedAts.length >= 2
+                ? [
+                    {
+                      'operator': 'ztm',
+                      'stop_id': 'ztm:65',
+                      'stop_name': 'Marszałkowska 01',
+                      'platform_code': '01',
+                      'route_id': 'ztm:18',
+                      'route_short_name': '18',
+                      'route_color': 'D32A00',
+                      'route_text_color': 'FFFFFF',
+                      'trip_id': 'ztm:past18',
+                      'service_date': '2026-12-01',
+                      'headsign': 'Łukasiewicza',
+                      'brigade': '1',
+                      'wheelchair_accessible': true,
+                      'scheduled_departure': '19:34:00',
+                      'scheduled_time': recentDep,
+                      'estimated_time': recentDep,
+                      'delay_seconds': 0,
+                      'is_realtime': false,
+                      'has_live_location': false,
+                      'canceled': false,
+                      'skipped': false,
+                      'vehicle_id': '',
+                    },
+                  ]
+                : [],
+          }),
+          200,
+          headers: const {'content-type': 'application/json; charset=utf-8'},
+        );
+      }
+      return http.Response('{}', 404);
+    });
+
+    await tester.pumpWidget(
+      AppScope(
+        api: PksttApiClient(httpClient: mockHttp),
+        favorites: FavoritesStore(prefs),
+        themeController: ThemeController(prefs),
+        child: MaterialApp(
+          theme: buildOneUiTheme(brightness: Brightness.light, useDynamicColor: false),
+          home: const TripTrackerScreen(tripId: 'ztm:225838'),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Tapping a stop on trip timeline opens DeparturesScreen for that stop (not RouteTimetableBoardScreen)
+    await tester.tap(find.text('Marszałkowska 01'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(DeparturesScreen), findsOneWidget);
+    expect(find.text('-5 min'), findsOneWidget);
+    expect(find.text('Zaplanuj datę'), findsOneWidget);
+
+    // Tap "-5 min" to look back 5 minutes
+    await tester.tap(find.text('-5 min'));
+    await tester.pumpAndSettle();
+
+    expect(requestedAts.length, greaterThanOrEqualTo(2));
+    expect(
+      requestedAts[0].difference(requestedAts[1]).inMinutes,
+      inInclusiveRange(4, 6),
+    );
+    expect(find.text('3 min temu'), findsOneWidget);
+    expect(find.text('Teraz'), findsOneWidget);
+  });
+
+  test('FavoritesStore exportBackupJson and importBackupJson preserve and merge without duplicates',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs1 = await SharedPreferences.getInstance();
+    final source = FavoritesStore(prefs1);
+
+    await source.toggle(
+      const FavoriteStop(
+        key: 'bay:marszalkowska:01',
+        groupId: 'marszalkowska',
+        title: 'Marszałkowska 01',
+        subtitle: '18 → Łukasiewicza',
+        operators: ['ztm'],
+        bayId: '01',
+        stopIds: ['ztm:65'],
+      ),
+    );
+    await source.toggleRoute(
+      const RouteSummary(
+        id: 'ztm:18',
+        operatorId: 'ztm',
+        shortName: '18',
+        longName: 'Obr. Poczty - Łukasiewicza',
+        routeType: 3,
+        color: 'D32A00',
+        textColor: 'FFFFFF',
+      ),
+    );
+    final backupJson = source.exportBackupJson();
+
+    SharedPreferences.setMockInitialValues({});
+    final prefs2 = await SharedPreferences.getInstance();
+    final restored = FavoritesStore(prefs2);
+    final r1 = await restored.importBackupJson(backupJson);
+    expect(r1.addedStops, 1);
+    expect(r1.addedRoutes, 1);
+    expect(restored.items.single.title, 'Marszałkowska 01');
+    expect(restored.routes.single.shortName, '18');
+
+    // Re-importing same backup does not create duplicates
+    final r2 = await restored.importBackupJson(backupJson);
+    expect(r2.addedStops, 0);
+    expect(r2.addedRoutes, 0);
+    expect(restored.items.length, 1);
+    expect(restored.routes.length, 1);
+  });
+
+  test('AppUpdater detects newer releases, honors skip/snooze, and invokes Android APK installer',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+
+    final mockClient = MockClient((req) async {
+      if (req.url.path.endsWith('/releases/latest')) {
+        return http.Response(
+          jsonEncode({
+            'tag_name': 'v1.2.0',
+            'body': 'Poprawki offline i szybsza mapa.',
+            'html_url': 'https://github.com/maciejdbrznsk/pkstt-app/releases/tag/v1.2.0',
+            'assets': [
+              {
+                'name': 'pkstt-android.apk',
+                'browser_download_url': 'https://example.com/pkstt-android.apk',
+                'size': 4,
+              },
+              {
+                'name': 'pkstt-ios.ipa',
+                'browser_download_url': 'https://example.com/pkstt-ios.ipa',
+                'size': 8,
+              },
+            ],
+          }),
+          200,
+        );
+      }
+      return http.Response('{}', 404);
+    });
+
+    final updater = AppUpdater(
+      prefs,
+      httpClient: mockClient,
+      platformOverride: TargetPlatform.android,
+      currentVersionProvider: () async =>
+          AppVersionTag.tryParse('1.0.0+1')!,
+    );
+
+    final first = await updater.checkForUpdate(manual: false);
+    expect(first.status, AppUpdateCheckStatus.updateAvailable);
+    expect(first.release?.displayVersion, '1.2.0');
+    expect(first.release?.apkDownloadUrl, 'https://example.com/pkstt-android.apk');
+    expect(first.release?.ipaDownloadUrl, 'https://example.com/pkstt-ios.ipa');
+
+    // Remind later snoozes automatic prompt, while manual check still sees the update
+    await updater.remindLater();
+    final snoozed = await updater.checkForUpdate(manual: false);
+    expect(snoozed.status, AppUpdateCheckStatus.snoozedOrSkipped);
+    final manualAfterSnooze = await updater.checkForUpdate(manual: true);
+    expect(manualAfterSnooze.status, AppUpdateCheckStatus.updateAvailable);
+
+    // Skipping exact version suppresses auto prompt until next version
+    await prefs.setInt('pkstt_update_snoozed_until_ms', 0);
+    await prefs.setInt('pkstt_update_last_check_ms', 0);
+    await updater.skipVersion('1.2.0');
+    final skipped = await updater.checkForUpdate(manual: false);
+    expect(skipped.status, AppUpdateCheckStatus.snoozedOrSkipped);
+  });
+
+  testWidgets('HomeScreen shows update dialog on Android with Download, Later, and Skip actions',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+
+    final mockApiHttp = MockClient((req) async {
+      if (req.url.path == '/v1/meta') {
+        return http.Response(
+          jsonEncode({'timezone': 'Europe/Warsaw', 'static_feeds': [], 'realtime_feeds': []}),
+          200,
+        );
+      }
+      if (req.url.path == '/v1/alerts') {
+        return http.Response(jsonEncode({'alerts': []}), 200);
+      }
+      return http.Response('{}', 404);
+    });
+
+    final mockUpdaterHttp = MockClient((req) async {
+      return http.Response(
+        jsonEncode({
+          'tag_name': 'v1.1.0',
+          'body': 'Dodano powiadomienia o aktualizacjach.',
+          'html_url': 'https://github.com/maciejdbrznsk/pkstt-app/releases/tag/v1.1.0',
+          'assets': [
+            {
+              'name': 'pkstt-android.apk',
+              'browser_download_url': 'https://example.com/pkstt.apk',
+              'size': 1024,
+            },
+          ],
+        }),
+        200,
+      );
+    });
+
+    final updater = AppUpdater(
+      prefs,
+      httpClient: mockUpdaterHttp,
+      platformOverride: TargetPlatform.android,
+      currentVersionProvider: () async => AppVersionTag.tryParse('1.0.0+1')!,
+    );
+
+    await tester.pumpWidget(
+      AppScope(
+        api: PksttApiClient(httpClient: mockApiHttp),
+        favorites: FavoritesStore(prefs),
+        themeController: ThemeController(prefs),
+        updater: updater,
+        child: MaterialApp(
+          theme: buildOneUiTheme(brightness: Brightness.light, useDynamicColor: false),
+          home: const HomeScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Aktualizacja 1.1.0'), findsOneWidget);
+    expect(find.text('Pobierz i zainstaluj'), findsOneWidget);
+    expect(find.text('Przypomnij później'), findsOneWidget);
+    expect(find.text('Pomiń tę wersję'), findsOneWidget);
+
+    await tester.tap(find.text('Pomiń tę wersję'));
+    await tester.pumpAndSettle();
+    expect(find.text('Aktualizacja 1.1.0'), findsNothing);
+    expect(prefs.getString('pkstt_skipped_app_version'), '1.1.0');
+  });
+
+  testWidgets('HomeScreen update dialog offers SideStore and AltStore actions on iOS',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+
+    final mockApiHttp = MockClient((req) async {
+      if (req.url.path == '/v1/meta') {
+        return http.Response(
+          jsonEncode({'timezone': 'Europe/Warsaw', 'static_feeds': [], 'realtime_feeds': []}),
+          200,
+        );
+      }
+      if (req.url.path == '/v1/alerts') {
+        return http.Response(jsonEncode({'alerts': []}), 200);
+      }
+      return http.Response('{}', 404);
+    });
+
+    final mockUpdaterHttp = MockClient((req) async {
+      return http.Response(
+        jsonEncode({
+          'tag_name': 'v1.1.0',
+          'body': 'Wersja dla iOS.',
+          'html_url': 'https://github.com/maciejdbrznsk/pkstt-app/releases/tag/v1.1.0',
+          'assets': [
+            {
+              'name': 'pkstt-ios.ipa',
+              'browser_download_url': 'https://example.com/pkstt-ios.ipa',
+              'size': 2048,
+            },
+          ],
+        }),
+        200,
+      );
+    });
+
+    final updater = AppUpdater(
+      prefs,
+      httpClient: mockUpdaterHttp,
+      platformOverride: TargetPlatform.iOS,
+      currentVersionProvider: () async => AppVersionTag.tryParse('1.0.0+1')!,
+    );
+
+    await tester.pumpWidget(
+      AppScope(
+        api: PksttApiClient(httpClient: mockApiHttp),
+        favorites: FavoritesStore(prefs),
+        themeController: ThemeController(prefs),
+        updater: updater,
+        child: MaterialApp(
+          theme: buildOneUiTheme(brightness: Brightness.light, useDynamicColor: false),
+          home: const HomeScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Aktualizacja 1.1.0'), findsOneWidget);
+    expect(find.text('Aktualizuj w SideStore'), findsOneWidget);
+    expect(find.text('AltStore'), findsOneWidget);
+    expect(find.text('Pobierz IPA'), findsOneWidget);
+
+    await tester.tap(find.text('Przypomnij później'));
+    await tester.pumpAndSettle();
+    expect(prefs.getInt('pkstt_update_snoozed_until_ms'), greaterThan(0));
   });
 }

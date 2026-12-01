@@ -3,6 +3,7 @@ import '../app_scope.dart';
 import '../models/transit_models.dart';
 import '../services/favorites_store.dart';
 import '../theme/one_ui_theme.dart';
+import '../utils/transit_format.dart';
 import '../widgets/one_ui_widgets.dart';
 import 'departures_screen.dart';
 import 'live_map_screen.dart';
@@ -219,12 +220,7 @@ class _BayVariantCard extends StatelessWidget {
     final p = context.oneUi;
     final favorites = AppScope.of(context).favorites;
     final bayFavKey = FavoritesStore.bayKey(group.groupId, bay.bayId);
-    final summarySub = bay.sampleDirections.isNotEmpty
-        ? bay.sampleDirections
-            .take(2)
-            .map((d) => '${d.routeShortName} → ${d.headsign}')
-            .join(' · ')
-        : '';
+    final summarySub = formatBaySummarySubtitle(bay);
 
     return OneUiCard(
       onTap: onTap,
@@ -278,7 +274,12 @@ class _BayVariantCard extends StatelessWidget {
               ListenableBuilder(
                 listenable: favorites,
                 builder: (ctx, _) {
-                  final isFav = favorites.isFavorite(bayFavKey);
+                  final isFav = favorites.isFavoriteStopMatch(
+                    key: bayFavKey,
+                    groupId: group.groupId,
+                    bayId: bay.bayId,
+                    stopIds: bay.stopIds,
+                  );
                   return IconButton(
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
@@ -286,7 +287,7 @@ class _BayVariantCard extends StatelessWidget {
                       isFav ? Icons.star_rounded : Icons.star_border_rounded,
                       color: isFav ? p.warnAmber : p.inkSecondary,
                     ),
-                    tooltip: 'Przypnij do ulubionych',
+                    tooltip: isFav ? 'Usuń z ulubionych' : 'Przypnij do ulubionych',
                     onPressed: () => favorites.toggle(
                       FavoriteStop(
                         key: bayFavKey,
@@ -294,7 +295,7 @@ class _BayVariantCard extends StatelessWidget {
                         title: bay.label,
                         subtitle: summarySub,
                         operators: bay.operators,
-                        bayId: bay.platformCode.isNotEmpty ? bay.platformCode : bay.bayId,
+                        bayId: bay.bayId,
                         stopIds: bay.stopIds,
                       ),
                     ),
