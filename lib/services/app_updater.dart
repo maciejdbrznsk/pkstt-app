@@ -29,12 +29,12 @@ class AppVersionTag {
 
   static AppVersionTag? tryParse(String input) {
     final cleaned = input.trim().replaceFirst(RegExp(r'^[vV]'), '');
-    final m = RegExp(r'^(\d+)\.(\d+)\.(\d+)(?:\+(\d+))?').firstMatch(cleaned);
+    final m = RegExp(r'^(\d+)\.(\d+)(?:\.(\d+))?(?:\+(\d+))?').firstMatch(cleaned);
     if (m == null) return null;
     return AppVersionTag(
       major: int.parse(m.group(1)!),
       minor: int.parse(m.group(2)!),
-      patch: int.parse(m.group(3)!),
+      patch: m.group(3) != null ? int.parse(m.group(3)!) : 0,
       build: m.group(4) != null ? int.parse(m.group(4)!) : 0,
       raw: cleaned,
     );

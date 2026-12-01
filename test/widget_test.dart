@@ -1427,4 +1427,74 @@ void main() {
     await tester.pumpAndSettle();
     expect(prefs.getInt('pkstt_update_snoozed_until_ms'), greaterThan(0));
   });
+
+  test('AppVersionTag parses 2/3-segment tags and treats matching release builds as upToDate', () {
+    final installed = AppVersionTag.tryParse('1.0.2+4')!;
+    final sameTagNoBuild = AppVersionTag.tryParse('v1.0.2')!;
+    final sameTagExactBuild = AppVersionTag.tryParse('v1.0.2+4')!;
+    final twoPart = AppVersionTag.tryParse('v1.1')!;
+
+    expect(sameTagNoBuild.isNewerThan(installed), isFalse);
+    expect(sameTagExactBuild.isNewerThan(installed), isFalse);
+    expect(twoPart.displayVersion, '1.1.0');
+    expect(twoPart.isNewerThan(installed), isTrue);
+  });
+
+  testWidgets('Dismissing update dialog via close button snoozes startup prompt', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+
+    final mockApiHttp = MockClient((req) async {
+      if (req.url.path == '/v1/meta') {
+        return http.Response(
+          jsonEncode({'timezone': 'Europe/Warsaw', 'static_feeds': [], 'realtime_feeds': []}),
+          200,
+        );
+      }
+      if (req.url.path == '/v1/alerts') {
+        return http.Response(jsonEncode({'alerts': []}), 200);
+      }
+      return http.Response('{}', 404);
+    });
+
+    final mockUpdaterHttp = MockClient((req) async {
+      return http.Response(
+        jsonEncode({
+          'tag_name': 'v1.1.0',
+          'body': 'Poprawki.',
+          'html_url': 'https://github.com/maciejdbrznsk/pkstt-app/releases/tag/v1.1.0',
+          'assets': const [],
+        }),
+        200,
+      );
+    });
+
+    final updater = AppUpdater(
+      prefs,
+      httpClient: mockUpdaterHttp,
+      platformOverride: TargetPlatform.android,
+      currentVersionProvider: () async => AppVersionTag.tryParse('1.0.2+2')!,
+    );
+
+    await tester.pumpWidget(
+      AppScope(
+        api: PksttApiClient(httpClient: mockApiHttp),
+        favorites: FavoritesStore(prefs),
+        themeController: ThemeController(prefs),
+        updater: updater,
+        child: MaterialApp(
+          theme: buildOneUiTheme(brightness: Brightness.light, useDynamicColor: false),
+          home: const HomeScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Aktualizacja 1.1.0'), findsOneWidget);
+    await tester.tap(find.byTooltip('Zamknij'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Aktualizacja 1.1.0'), findsNothing);
+    expect(prefs.getInt('pkstt_update_snoozed_until_ms'), greaterThan(0));
+  });
 }

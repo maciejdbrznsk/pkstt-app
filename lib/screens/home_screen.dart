@@ -68,8 +68,8 @@ class _HomeScreenState extends State<HomeScreen> {
     AppUpdateRelease release,
     AppVersionTag currentVersion,
     AppUpdater updater,
-  ) {
-    return showDialog<void>(
+  ) async {
+    final acted = await showDialog<bool>(
       context: context,
       builder: (ctx) => _AppUpdateDialog(
         release: release,
@@ -77,6 +77,10 @@ class _HomeScreenState extends State<HomeScreen> {
         updater: updater,
       ),
     );
+    // Snooze if the user closed via X, back button, or barrier tap without choosing an action.
+    if (acted != true) {
+      await updater.remindLater();
+    }
   }
 
   void _onResumeOnline() {
@@ -1522,7 +1526,7 @@ class _AppUpdateDialog extends StatelessWidget {
                       if (!launched) {
                         await updater.openUrl(release.htmlUrl);
                       }
-                      nav.pop();
+                      nav.pop(true);
                     },
                     icon: const Icon(Icons.system_update_rounded, size: 18),
                     label: const Text(
@@ -1547,7 +1551,7 @@ class _AppUpdateDialog extends StatelessWidget {
                           if (!launched) {
                             await updater.openUrl(release.htmlUrl);
                           }
-                          nav.pop();
+                          nav.pop(true);
                         },
                         style: OutlinedButton.styleFrom(
                           foregroundColor: p.accent,
@@ -1563,7 +1567,7 @@ class _AppUpdateDialog extends StatelessWidget {
                         onPressed: () async {
                           final nav = Navigator.of(context);
                           await updater.openUrl(release.ipaDownloadUrl ?? release.htmlUrl);
-                          nav.pop();
+                          nav.pop(true);
                         },
                         style: OutlinedButton.styleFrom(
                           foregroundColor: p.ink,
@@ -1580,7 +1584,7 @@ class _AppUpdateDialog extends StatelessWidget {
                   width: double.infinity,
                   child: FilledButton.icon(
                     onPressed: () {
-                      Navigator.of(context).pop();
+                      Navigator.of(context).pop(true);
                       if (hasApk && updater.isAndroid) {
                         unawaited(updater.downloadAndInstallApk(release));
                       } else {
@@ -1608,7 +1612,7 @@ class _AppUpdateDialog extends StatelessWidget {
                       onPressed: () async {
                         final nav = Navigator.of(context);
                         await updater.skipVersion(release.displayVersion);
-                        nav.pop();
+                        nav.pop(true);
                       },
                       child: Text(
                         'Pomiń tę wersję',
@@ -1625,7 +1629,7 @@ class _AppUpdateDialog extends StatelessWidget {
                       onPressed: () async {
                         final nav = Navigator.of(context);
                         await updater.remindLater();
-                        nav.pop();
+                        nav.pop(true);
                       },
                       child: Text(
                         'Przypomnij później',
