@@ -19,6 +19,15 @@
       "screenshots": [],
       "versions": [
         {
+          "version": "1.0.1",
+          "buildVersion": "1",
+          "date": "2026-12-01T19:23:06Z",
+          "localizedDescription": "Wydanie v1.0.1",
+          "downloadURL": "https://github.com/maciejdbrznsk/pkstt-app/releases/download/v1.0.1/pkstt-ios.ipa",
+          "size": 8059768,
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "1.0.0",
           "buildVersion": "1",
           "date": "2026-12-01T19:00:00Z",
